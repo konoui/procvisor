@@ -1,12 +1,15 @@
-CFLAGS ?= -O2 -Wall -Wextra
+CFLAGS ?= -O2 -g -Wall -Wextra
 CPPFLAGS += -I../kmod
 
-all: pvctl
+all: pvctl m3_test
 
 pvctl: pvctl.c ../kmod/pv_ioctl.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ pvctl.c
 
+m3_test: m3_test.c libpv.c libpv.h ../kmod/pv_ioctl.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ m3_test.c libpv.c
+
 clean:
-	rm -f pvctl
+	rm -f pvctl m3_test
 
 .PHONY: all clean

@@ -5,19 +5,43 @@
 1 つの Linux プロセスだけを VMX non-root で動かし、そのプロセス専用の EPT で
 コードページを execute-only にする (Readactor 型 XoM)。ホストの他のプロセスには影響させない。
 
-## 全体像 (Dune 方式)
+## 全体像 (Dune 方式、M3 時点)
 
 ```
-対象プロセス (guest CPL0)
-  アプリ + libc
-  runtime (libdune 相当): guest ページテーブル, IDT, syscall -> VMCALL 中継
--------------------------------------------- VM entry / VM exit
-pv.ko (host, VMX root)
-  per-CPU VMXON, プロセスごとの VMCS と EPT
-  EPT: GPA -> HPA を遅延作成 (EPT violation で get_user_pages)、mmu_notifier で同期
-  XoM: 登録された範囲の EPT エントリを X のみにする
-Linux カーネル (そのまま。syscall はホストが同じタスクとして処理)
+対象プロセス
+  [guest CPL0] アプリのコード + libc (VA はプロセスと同じ)
+      SYSCALL -> #UD (EFER.SCE=0) -> VM exit
+  [host ring 3] libpv (tools/libpv.c): syscall を代わりに実行して RUN に戻る
+-------------------------------------------- ioctl(PV_IOC_RUN)
+pv.ko = kvm-intel.ko (host, VMX root)
+  per-CPU VMXON、vCPU ごとの VMCS / EPT / VPID / FPU 状態
+  guest ページテーブル: モジュールが作る静的な表 (1 GiB ページ)。guest からは見えない
+  EPT: 空で始め、EPT violation でそのページを pin してマップ (VMA の権限どおり)
+Linux カーネル (そのまま)
 ```
+
+### M3 で決めたこと
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| guest ページテーブル | モジュールが静的に作る (VA → GPA を 1 GiB ページで固定)。表は EPT 経由でのみ見え、guest の VA 空間には置かない | ランタイム側でミラーする必要がなく、guest が書き換えられない。保護は EPT だけで行う |
+| GPA の割り当て | MAXPHYADDR=46 なので VA(47bit) をそのまま GPA にできない。512 GiB 単位のスロット 127 個を vCPU 作成時に配置 (低位 4TiB、バイナリ+ヒープ、スタック、mmap 領域を下へ) | Ubuntu は ASLR の幅が広く (PIE が 0x64.. など)、固定の窓では外れた |
+| syscall | guest は EFER.SCE=0。SYSCALL は #UD で exit し、RUN が user に戻る。libpv が実行して再入 | sys_call_table に触れない。シグナルや exit も素直に動く |
+| arch_prctl(FS/GS) | libpv がエミュレート (guest の FS/GS base だけ変える) | ホスト側スレッドの TLS を壊さない |
+| fork/clone | -ENOSYS | M3 ではスレッド/子プロセス非対応 |
+| EPT の同期 | munmap/mprotect/madvise/MAP_FIXED/brk 縮小のあと libpv が PV_IOC_FLUSH (全 unpin) | mmu_notifier は M4 |
+| CPU 移動 | VMCS は最後に動いた CPU に残す。別 CPU で動くときは旧 CPU で VMCLEAR (IPI) | KVM と同じ。CPU ごとに active な VMCS の一覧を持ち、offline / VMXOFF 時に VMCLEAR |
+| TLB | VMXON 直後に INVEPT/INVVPID (global)。EPT の差し替え時は、その EPTP を使った CPU に次回 entry 前に INVEPT。破棄時は IPI で INVEPT | 解放したページへの古い変換を残さない |
+| FPU | `fpu_alloc_guest_fpstate` / `fpu_swap_kvm_fpstate` / `switch_fpu_return` (KVM 用 export) | guest のベクタレジスタ状態をホスト側の C コードから守る |
+| VM exit で壊れるホスト状態 | GDT limit、DS/ES、DEBUGCTL、TSS limit、KERNEL_GS_BASE (guest の SWAPGS)、PKRU を RUN の終わりに戻す | |
+| guest の特権命令 | CR/MSR/IO/HLT/INVLPG/LGDT/WBINVD/MOV DR/CR8 などはすべて exit させ PV_EXIT_UNHANDLED | CPL0 で動かすので、ホストに影響する操作は全部止める |
+
+### M3 時点の制約
+
+- スレッド、fork 非対応。シグナルハンドラはホスト側 (guest 外) で動く。
+- VM_IO / VM_PFNMAP の領域 (vDSO の vvar など) は未対応 (MEMFAULT)。
+- 選ばれたスロットの外の VA は #PF。
+- ページは pin したまま。mmu_notifier がないので、libpv を通らないマッピング変更には追従しない。
 
 ## マイルストーン
 
@@ -26,7 +50,7 @@ Linux カーネル (そのまま。syscall はホストが同じタスクとし�
 | M0 | 機能確認 (`pv_probe`) | EC2 で `execute_only=yes` |
 | M1 | per-CPU の VMXON/VMXOFF | 全 CPU で ON/OFF を繰り返しても落ちない |
 | M2 | 自プロセスを VM に入れて戻る | ioctl で VM entry し、VMCALL で戻る |
-| M3 | syscall 中継 | guest から `write(1, ...)` が出力される |
+| M3 | syscall 中継 | guest から `write(1, ...)` が出力される (済) |
 | M4 | EPT の遅延作成と mmu_notifier | malloc / mmap / munmap を繰り返すテストが通る |
 | M5 | XoM | コード読み出しで違反を検出、通常実行は継続 |
 | M6 | 評価 | JIT-ROP 風 PoC を止める。nested 上なので性能は参考値 |
@@ -55,6 +79,5 @@ Linux カーネル (そのまま。syscall はホストが同じタスクとし�
 
 ## 未決事項
 
-- guest のページテーブル: runtime がホストの配置をミラーする (Dune 方式) か、別の方法か。M2 で決める。
 - XoM 範囲の決め方: 起動時に `PT_LOAD` (PF_X) を列挙 + mmap/mprotect の中継時に更新、で始める。
 - 違反時の扱い: まずはログのみ、次にプロセス停止。

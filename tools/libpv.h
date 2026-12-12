@@ -1,0 +1,40 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * libpv: run functions of this process inside a procvisor vCPU.
+ *
+ *   struct pv_ctx c;
+ *   long ret;
+ *   pv_open(&c);
+ *   pv_call(&c, fn, arg, &ret);     // fn(arg) runs in the guest (CPL0, own EPT)
+ *
+ * System calls made by the guest come back here and are performed by this
+ * (host) thread; arch_prctl(FS/GS) is emulated, fork/clone are refused.
+ * Signal handlers run on the host side.
+ */
+#ifndef LIBPV_H
+#define LIBPV_H
+
+#include <stdio.h>
+#include <linux/types.h>
+#include "pv_ioctl.h"
+
+#define PV_HC_RETURN	0x7076	/* guest function returned; value in rdi */
+
+struct pv_ctx {
+	int dev, vcpu;
+	void *stack;
+	size_t stack_size;
+	unsigned long brk;		/* last known program break */
+	unsigned long syscalls, flushes;
+	struct pv_run last;		/* exit that ended the last failed pv_call */
+};
+
+int pv_open(struct pv_ctx *c);
+void pv_close(struct pv_ctx *c);
+/* 0: fn returned (*ret set). -1: errno set, or the guest stopped (c->last). */
+int pv_call(struct pv_ctx *c, long (*fn)(void *), void *arg, long *ret);
+int pv_stats(struct pv_ctx *c, struct pv_vcpu_stats *st);
+const char *pv_exit_name(unsigned int exit);
+void pv_print_exit(FILE *f, const struct pv_run *r);
+
+#endif /* LIBPV_H */
