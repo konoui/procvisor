@@ -41,6 +41,18 @@ Linux カーネル (そのまま。syscall はホストが同じタスクとし�
 - ホストの CET (S_CET, SSP) と PKRU, XSAVE 状態を VM entry/exit で正しく扱う。
 - kvm_intel と VMXON を取り合わない (開発機ではブラックリスト)。
 
+## カーネル 7.0 での制約と回避 (ハック)
+
+`cr4_update_irqsoff()` / `cr4_read_shadow()` / `cpu_emergency_{,un}register_virt_callback()` は
+`module:kvm,kvm-amd,kvm-intel` 限定の export になっている。CR4 の shadow を更新せずに VMXE を立てると、
+後でカーネルが shadow から CR4 を書き戻した時点で VMX 動作中に VMXE が落ち #GP になるため、生の
+`mov cr4` は使えない。
+
+そこで pv.ko を **`kvm-intel` というモジュール名でビルド**する (`kmod/Makefile` の `PV_MODNAME`)。
+制限はモジュール名だけで判定されるので通る。本物の kvm_intel とは同時に読み込めない。
+将来きれいにするなら、export を広げた独自カーネルか、KVM 改造案に移る。
+標準 KVM (7.0) のメモリ属性は `PRIVATE` のみで、execute-only は指定できないことも確認済み。
+
 ## 未決事項
 
 - guest のページテーブル: runtime がホストの配置をミラーする (Dune 方式) か、別の方法か。M2 で決める。

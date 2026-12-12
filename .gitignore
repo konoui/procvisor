@@ -11,3 +11,5 @@
 # local
 .env
 *.pem
+.logs/
+user-data.dry-run.sh
