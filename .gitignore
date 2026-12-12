@@ -1,0 +1,13 @@
+# kbuild artifacts
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+.*.cmd
+*.order
+*.symvers
+.tmp_versions/
+# local
+.env
+*.pem
