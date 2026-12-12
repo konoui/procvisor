@@ -12,6 +12,8 @@
 static long pv_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct pv_status st;
+	struct pv_test_run tr;
+	long ret;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -24,6 +26,15 @@ static long pv_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case PV_IOC_STATUS:
 		pv_vmx_status(&st);
 		if (copy_to_user((void __user *)arg, &st, sizeof(st)))
+			return -EFAULT;
+		return 0;
+	case PV_IOC_TEST_RUN:
+		if (copy_from_user(&tr, (void __user *)arg, sizeof(tr)))
+			return -EFAULT;
+		ret = pv_test_run(&tr);
+		if (ret)
+			return ret;
+		if (copy_to_user((void __user *)arg, &tr, sizeof(tr)))
 			return -EFAULT;
 		return 0;
 	default:

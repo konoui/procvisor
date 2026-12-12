@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* pvctl: drive /dev/procvisor.  pvctl on|off|status|cycle N|expect ON ONLINE */
+/* pvctl: drive /dev/procvisor.  pvctl on|off|status|cycle N|expect ON ONLINE|testrun N */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -39,7 +39,7 @@ static void do_ioctl(unsigned long cmd, const char *name)
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
-		fprintf(stderr, "usage: pvctl on|off|status|cycle N|expect ON ONLINE\n");
+		fprintf(stderr, "usage: pvctl on|off|status|cycle N|expect ON ONLINE|testrun N\n");
 		return 2;
 	}
 
@@ -86,6 +86,24 @@ int main(int argc, char **argv)
 		printf("enabled=%u vmx_on=%u/%u (expect %lu/%lu)\n",
 		       st.enabled, st.vmx_on_cpus, st.online_cpus, on, online);
 		if (st.vmx_on_cpus != on || st.online_cpus != online)
+			return 1;
+	} else if (!strcmp(argv[1], "testrun") && argc == 3) {
+		struct pv_test_run tr = { .count = strtoull(argv[2], NULL, 0) };
+
+		if (ioctl(dev, PV_IOC_TEST_RUN, &tr)) {
+			fprintf(stderr, "PV_IOC_TEST_RUN: %s\n", strerror(errno));
+			return 1;
+		}
+		printf("testrun: result=%d pings=%llu rbx=%llu exits=%llu intr=%llu nmi=%llu "
+		       "reason=0x%x qual=0x%llx rip=0x%llx insn_err=%u\n",
+		       tr.result, (unsigned long long)tr.pings, (unsigned long long)tr.guest_rbx,
+		       (unsigned long long)tr.exits, (unsigned long long)tr.ext_intr_exits,
+		       (unsigned long long)tr.nmi_exits, tr.exit_reason,
+		       (unsigned long long)tr.exit_qual, (unsigned long long)tr.guest_rip,
+		       tr.insn_error);
+		printf("testrun: %.0f ns per PING round trip\n",
+		       tr.pings ? (double)tr.elapsed_ns / tr.pings : 0.0);
+		if (tr.result || tr.pings != tr.count || tr.guest_rbx != tr.count)
 			return 1;
 	} else {
 		fprintf(stderr, "bad command\n");

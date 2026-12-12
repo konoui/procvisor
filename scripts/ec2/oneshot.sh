@@ -67,15 +67,25 @@ state() {
 		--query 'Reservations[0].Instances[0].State.Name' --output text 2>/dev/null || echo unknown
 }
 
-(cd "$ROOT" && COPYFILE_DISABLE=1 tar -czf "$WORK/src.tgz" \
-	--exclude '*.o' --exclude '*.ko' --exclude '*.cmd' --exclude '*.mod' \
-	--exclude '*.mod.c' --exclude 'tools/pvctl' kmod tools tests)
+# Sources travel inside the user data as plain-text heredocs; the whole user
+# data is gzipped (cloud-init decompresses it) to stay under the 16 KiB limit.
+SRC_FILES=$(cd "$ROOT" && ls kmod/Makefile kmod/*.c kmod/*.h kmod/*.S tools/Makefile tools/*.c "tests/$TEST.sh" 2>/dev/null)
+emit_sources() {
+	local f n=0
+	for f in $SRC_FILES; do
+		n=$((n + 1))
+		printf "mkdir -p '%s'\ncat > '%s' <<'PV_EOF_%d'\n" "$(dirname "$f")" "$f" "$n"
+		cat "$ROOT/$f"
+		printf 'PV_EOF_%d\n' "$n"
+	done
+}
 
 {
 	cat <<PV_HDR
 #!/bin/bash
 shutdown -h +$MAX_MIN "procvisor: safety shutdown"
-exec > >(tee /dev/ttyS0) 2>&1
+# cloud-init already copies this script's output to the serial console.
+exec 2>&1
 echo PV_STAGE_START
 
 # Turn every kind of hang into panic -> reboot, and print all kernel messages
@@ -124,11 +134,9 @@ if ! { apt-get -o DPkg::Lock::Timeout=300 update -q && \\
 fi
 echo PV_STAGE_APT_OK
 mkdir -p /root/pv && cd /root/pv
-base64 -d <<'PV_EOF_SRC' | tar -xz
 PV_HDR
-	base64 < "$WORK/src.tgz"
+	emit_sources
 	cat <<PV_TAIL
-PV_EOF_SRC
 echo "PV_KERNEL \$(uname -r)"
 dmesg -C
 touch /var/lib/pv/started
@@ -138,8 +146,9 @@ touch /var/lib/pv/finished
 PV_TAIL
 } > "$WORK/user-data.sh"
 
-SIZE=$(wc -c < "$WORK/user-data.sh" | tr -d ' ')
-[ "$SIZE" -lt 16000 ] || { echo "user data too large: $SIZE bytes"; exit 2; }
+gzip -9 -n -c "$WORK/user-data.sh" > "$WORK/user-data.gz"
+SIZE=$(wc -c < "$WORK/user-data.gz" | tr -d ' ')
+[ "$SIZE" -lt 16000 ] || { echo "user data too large even gzipped: $SIZE bytes (move sources to S3)"; exit 2; }
 if [ "${PV_DRY_RUN:-0}" = 1 ]; then
 	cp "$WORK/user-data.sh" "${PV_DRY_RUN_OUT:-./user-data.dry-run.sh}"
 	echo ">> dry run: user data (${SIZE}B) written, nothing launched"
@@ -150,13 +159,13 @@ AMI=$(aws ssm get-parameter --region "$REGION" \
 	--name /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id \
 	--query Parameter.Value --output text)
 
-echo ">> launching $TYPE in $REGION for tests/$TEST.sh (user data ${SIZE}B, self-shutdown ${MAX_MIN}m)"
+echo ">> launching $TYPE in $REGION for tests/$TEST.sh (user data ${SIZE}B gzipped, self-shutdown ${MAX_MIN}m)"
 IID=$(aws ec2 run-instances --region "$REGION" \
 	--image-id "$AMI" --instance-type "$TYPE" \
 	--cpu-options "NestedVirtualization=enabled" \
 	--instance-initiated-shutdown-behavior terminate \
 	--block-device-mappings '[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":8,"VolumeType":"gp3","DeleteOnTermination":true}}]' \
-	--user-data "file://$WORK/user-data.sh" \
+	--user-data "fileb://$WORK/user-data.gz" \
 	--tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$TAG}]" \
 		"ResourceType=volume,Tags=[{Key=Name,Value=$TAG}]" \
 	--query 'Instances[0].InstanceId' --output text)

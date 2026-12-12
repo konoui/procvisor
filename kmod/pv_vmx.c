@@ -38,13 +38,6 @@
 
 #include "pv.h"
 
-/* rdmsrl() was renamed rdmsrq() in v6.16. */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
-#define pv_rdmsr(msr, val) rdmsrq(msr, val)
-#else
-#define pv_rdmsr(msr, val) rdmsrl(msr, val)
-#endif
-
 #define PV_BASIC_REGION_SIZE(b)	(((b) >> 32) & 0x1fff)
 #define PV_BASIC_32BIT_ADDR	(1ULL << 48)
 
@@ -195,6 +188,26 @@ int pv_vmx_disable(void)
 	cpus_read_unlock();
 	mutex_unlock(&pv_vmx_lock);
 	return 0;
+}
+
+int pv_vmx_get(void)
+{
+	mutex_lock(&pv_vmx_lock);
+	if (!pv_enabled) {
+		mutex_unlock(&pv_vmx_lock);
+		return -ENXIO;
+	}
+	return 0;
+}
+
+void pv_vmx_put(void)
+{
+	mutex_unlock(&pv_vmx_lock);
+}
+
+u32 pv_vmx_revision(void)
+{
+	return pv_vmcs_revision;
 }
 
 void pv_vmx_status(struct pv_status *st)
