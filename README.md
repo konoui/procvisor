@@ -30,6 +30,24 @@ AWS_PROFILE=prod scripts/ec2/sweep.sh          # 残骸の確認 (--yes で削�
 SSH 鍵やセキュリティグループは作らない。結果はシリアルコンソールから読み、
 全文を `.logs/<test>-<instance>.console.log` に保存する。
 
+### 開発用インスタンス (SSH、日常の試行錯誤用)
+
+```sh
+export AWS_PROFILE=prod
+scripts/ec2/dev.sh up          # 起動 (SG は自分の IPv4/32 のみ、Instance Connect で鍵登録なし)
+scripts/ec2/dev.sh run m2      # ソース同期 → tests/m2.sh 実行 (.logs/dev-*.log に保存)
+scripts/ec2/dev.sh status      # 自動電源断までの残り時間
+scripts/ec2/dev.sh extend 60   # 期限を「今から 60 分」に変更 (最大 480)
+scripts/ec2/dev.sh down        # 終了、SG とアラームを削除、sweep で確認
+```
+
+ハング時: `console` (シリアルコンソール)、`nmi` (固まったカーネルに panic させる)、
+`reboot`、panic 後の再起動を待つ `wait`、前回起動のカーネルログ `lastlog`。
+
+課金の止め方: `down` / インスタンス内タイマー (期限 120 分、SSH 無接続 30 分で電源断 =
+terminate、再起動後も有効) / CloudWatch アラーム (ステータスチェック失敗 5 分で terminate) /
+`sweep.sh --yes`。
+
 ## インスタンスを必ず止める仕組み
 
 カーネルモジュールでカーネルが固まると、インスタンス内のタイマー (`shutdown -h`) は動かない。
