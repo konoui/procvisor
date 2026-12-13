@@ -1,0 +1,59 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * pv_vm: what the threads of one process share: the EPT, the guest page
+ * tables and the link to the mm. Each vCPU (pv_vcpu.c) holds a reference.
+ */
+#ifndef PV_VM_H
+#define PV_VM_H
+
+#include <linux/cpumask.h>
+#include <linux/mmu_notifier.h>
+#include <linux/refcount.h>
+#include <linux/spinlock.h>
+
+#include "pv_ept.h"
+#include "pv_ioctl.h"
+
+/* ---- guest-physical layout --------------------------------------------- */
+
+#define PV_SLOT_SHIFT		39				/* one PML4 entry: 512 GiB */
+#define PV_MIN_PHYS_BITS	46
+#define PV_GPA_SLOTS		(1U << (PV_MIN_PHYS_BITS - PV_SLOT_SHIFT))	/* 128 */
+#define PV_USER_SLOTS		(PV_GPA_SLOTS - 1)
+#define PV_VA_SLOTS		256				/* user half of the PML4 */
+#define PV_GPA_INTERNAL		((u64)PV_USER_SLOTS << PV_SLOT_SHIFT)	/* guest page tables */
+#define PV_GPT_PAGES		(1 + PV_USER_SLOTS)
+#define PV_NO_SLOT		0xffff	/* VA slot 255 (the stack) is a valid value */
+
+struct pv_vm {
+	refcount_t refs;		/* the VM fd and each vCPU */
+	struct mm_struct *mm;		/* mmgrab()ed; used only by tasks of this mm */
+
+	/* Set at creation, constant afterwards. */
+	struct page *gpt[PV_GPT_PAGES];
+	u16 slot_va[PV_GPA_SLOTS];	/* GPA slot -> VA slot (PML4 index), PV_NO_SLOT */
+	u16 va_slot[PV_VA_SLOTS];	/* VA slot -> GPA slot, PV_NO_SLOT */
+	unsigned int nr_slots;
+
+	struct pv_ept ept;		/* leaves: under mmu_lock */
+	cpumask_var_t ept_used;		/* CPUs that may cache translations of this EPTP */
+
+	spinlock_t mmu_lock;		/* everything below */
+	struct mmu_notifier mn;
+	bool mn_registered;
+	bool mm_dead;			/* ->release ran */
+	unsigned long mmu_seq;		/* bumped at the end of every invalidation */
+	int mmu_in_progress;		/* invalidations between start and end ... */
+	u64 inv_start, inv_end;		/* ... and the union of their ranges */
+	struct pv_vm_stats stats;
+};
+
+void pv_vm_get(struct pv_vm *vm);
+void pv_vm_put(struct pv_vm *vm);	/* may sleep */
+bool pv_vm_gpa_to_va(struct pv_vm *vm, u64 gpa, u64 *va);
+int pv_vm_fault(struct pv_vm *vm, u64 gpa, u64 va, bool write, bool fetch, bool *flush);
+
+/* pv_vcpu.c */
+long pv_vcpu_create(struct pv_vm *vm);
+
+#endif /* PV_VM_H */

@@ -263,21 +263,21 @@ static void test_thp(struct pv_ctx *c)
 
 static void test_vdso(struct pv_ctx *c)
 {
-	struct pv_vcpu_stats a, b;
+	struct pv_stats a, b;
 	struct timespec ts;
 	long t = 0, before, after;
 
-	pv_stats(c, &a);
+	pv_get_stats(c, &a);
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	before = ts.tv_sec * 1000000000L + ts.tv_nsec;
 	if (pv_call(c, g_clock, NULL, &t))
 		pv_print_exit(stdout, &c->last);
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	after = ts.tv_sec * 1000000000L + ts.tv_nsec;
-	pv_stats(c, &b);
+	pv_get_stats(c, &b);
 	CHECK("vdso-clock", t >= before && t <= after, "%ld ns after the host's reading", t - before);
-	CHECK("vdso-no-syscall", b.syscalls == a.syscalls, "%llu system calls, %llu pfnmap faults",
-	      b.syscalls - a.syscalls, b.pfnmap_faults - a.pfnmap_faults);
+	CHECK("vdso-no-syscall", b.cpu.syscalls == a.cpu.syscalls, "%llu system calls, %llu pfnmap faults",
+	      b.cpu.syscalls - a.cpu.syscalls, b.vm.pfnmap_faults - a.vm.pfnmap_faults);
 }
 
 static void *race_helper(void *arg)
@@ -317,22 +317,22 @@ static void *race_helper(void *arg)
 static void test_race(struct pv_ctx *c, int sec)
 {
 	struct race r = { .page = anon(PG), .seconds = sec };
-	struct pv_vcpu_stats a, b;
+	struct pv_stats a, b;
 	pthread_t th;
 	long ret = -1;
 
-	pv_stats(c, &a);
+	pv_get_stats(c, &a);
 	pthread_create(&th, NULL, race_helper, &r);
 	if (pv_call(c, g_race, &r, &ret))
 		pv_print_exit(stdout, &c->last);
 	pthread_join(th, NULL);
-	pv_stats(c, &b);
+	pv_get_stats(c, &b);
 	CHECK("invalidation-race", ret == 0 && r.stale == 0 && r.strict > 1000,
 	      "%ld replacements, %ld guest reads, %ld checked, %ld stale", r.gen, r.loops,
 	      r.strict, r.stale);
 	printf("         invalidations %llu, retried faults %llu, spurious %llu\n",
-	       b.invalidations - a.invalidations, b.fault_retries - a.fault_retries,
-	       b.spurious_faults - a.spurious_faults);
+	       b.vm.invalidations - a.vm.invalidations, b.vm.fault_retries - a.vm.fault_retries,
+	       b.vm.spurious_faults - a.vm.spurious_faults);
 	munmap((void *)r.page, PG);
 }
 
@@ -347,7 +347,7 @@ static long g_touch(void *arg)
 int main(int argc, char **argv)
 {
 	const char *mode = argc > 1 ? argv[1] : "all";
-	struct pv_vcpu_stats st;
+	struct pv_stats st;
 	struct pv_ctx c;
 	long ret = -1;
 
@@ -387,7 +387,7 @@ int main(int argc, char **argv)
 		unlink(path);
 		close(fd);
 	}
-	if (!pv_stats(&c, &st))
+	if (!pv_get_stats(&c, &st))
 		pv_print_stats(stdout, &st);
 	pv_close(&c);
 	printf("PV_M4 %s (%d failures)\n", failures ? "FAIL" : "ok", failures);

@@ -269,7 +269,7 @@ static void call_check(struct pv_ctx *c, const char *name, long (*fn)(void *), v
 static int run_all(void)
 {
 	struct pv_ctx c;
-	struct pv_vcpu_stats st;
+	struct pv_stats st;
 	struct migrate_arg ma;
 	long ret, i;
 	double t0, t1, t2;
@@ -369,7 +369,7 @@ static int run_all(void)
 	t1 = now();
 	printf("PV_PERF first touch %.0f ns per 4KiB page\n", (t1 - t0) / 65536 * 1e9);
 
-	if (!pv_stats(&c, &st))
+	if (!pv_get_stats(&c, &st))
 		pv_print_stats(stdout, &st);
 	pv_close(&c);
 	printf("PV_M3 %s (%d failures)\n", failures ? "FAIL" : "ok", failures);

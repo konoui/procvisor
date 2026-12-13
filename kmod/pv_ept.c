@@ -2,11 +2,12 @@
 /*
  * 4-level EPT, built lazily one 4 KiB leaf at a time.
  *
- * Table pages are allocated by the faulting vCPU thread (pv_ept_prepare(),
- * may sleep) and freed only on destroy. Leaves are written and cleared under
- * the vCPU's mmu_lock, from the fault path and from the mmu_notifier; the
- * latter walks tables locklessly, so new table pointers are published with
- * WRITE_ONCE after the table is zeroed. TLB invalidation is the caller's job.
+ * Table pages are allocated by the faulting vCPU threads (pv_ept_prepare(),
+ * may sleep, no lock) and freed only on destroy. A new table is zeroed, then
+ * published with cmpxchg: of two vCPUs needing the same table one wins and
+ * the other frees its page. Leaves are written and cleared under the VM's
+ * mmu_lock, from the fault path and from the mmu_notifier. TLB invalidation
+ * is the caller's job.
  */
 #include <linux/kernel.h>
 #include <linux/gfp.h>
@@ -53,10 +54,13 @@ u64 *pv_ept_prepare(struct pv_ept *ept, u64 gpa)
 
 			if (!p)
 				return ERR_PTR(-ENOMEM);
-			v = page_to_phys(p) | PV_EPT_RWX;
-			smp_wmb();	/* zeroed table before it becomes reachable */
-			WRITE_ONCE(*ent, v);
-			ept->tables++;
+			v = cmpxchg64(ent, 0, page_to_phys(p) | PV_EPT_RWX);
+			if (v) {		/* another vCPU was faster */
+				__free_page(p);
+			} else {
+				v = page_to_phys(p) | PV_EPT_RWX;
+				atomic_long_inc(&ept->tables);
+			}
 		}
 		table = pv_ept_table(v);
 	}
@@ -138,7 +142,7 @@ static void pv_ept_free_table(struct pv_ept *ept, u64 *table, int level)
 		}
 		pv_ept_free_table(ept, pv_ept_table(v), level - 1);
 		free_page((unsigned long)pv_ept_table(v));
-		ept->tables--;
+		atomic_long_dec(&ept->tables);
 	}
 }
 
@@ -149,5 +153,5 @@ void pv_ept_destroy(struct pv_ept *ept)
 	pv_ept_free_table(ept, page_address(ept->root), 3);
 	__free_page(ept->root);
 	ept->root = NULL;
-	WARN_ON_ONCE(ept->tables || ept->mapped);
+	WARN_ON_ONCE(atomic_long_read(&ept->tables) || ept->mapped);
 }

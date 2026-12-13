@@ -8,7 +8,7 @@
 PV_MODNAME ?= kvm-intel
 
 obj-m := pv_probe.o $(PV_MODNAME).o
-$(PV_MODNAME)-y := pv_main.o pv_vmx.o pv_vmcs.o pv_testrun.o pv_vcpu.o pv_ept.o pv_vmenter.o
+$(PV_MODNAME)-y := pv_main.o pv_vmx.o pv_vmcs.o pv_testrun.o pv_vm.o pv_vcpu.o pv_ept.o pv_vmenter.o
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 

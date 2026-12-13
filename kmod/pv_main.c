@@ -28,8 +28,8 @@ static long pv_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (copy_to_user((void __user *)arg, &st, sizeof(st)))
 			return -EFAULT;
 		return 0;
-	case PV_IOC_CREATE_VCPU:
-		return pv_vcpu_create();
+	case PV_IOC_CREATE_VM:
+		return pv_vm_create();
 	case PV_IOC_TEST_RUN:
 		if (copy_from_user(&tr, (void __user *)arg, sizeof(tr)))
 			return -EFAULT;

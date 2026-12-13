@@ -43,6 +43,6 @@ void pv_vmcs_forget_current(void);
 void pv_invept_on_cpus(const struct cpumask *mask, u64 eptp);
 
 long pv_test_run(struct pv_test_run *r);
-long pv_vcpu_create(void);
+long pv_vm_create(void);
 
 #endif /* PV_H */

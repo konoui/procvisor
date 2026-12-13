@@ -20,7 +20,9 @@
   [host ring 3] libpv (tools/libpv.c): syscall を代わりに実行して RUN に戻る
 -------------------------------------------- ioctl(PV_IOC_RUN)
 pv.ko = kvm-intel.ko (host, VMX root)
-  per-CPU VMXON、vCPU ごとの VMCS / EPT / VPID / FPU 状態
+  per-CPU VMXON
+  pv_vm   (mm ごと、pv_vm.c)        : EPT、guest ページテーブル、スロット、mmu_notifier
+  pv_vcpu (スレッドごと、pv_vcpu.c) : VMCS、VPID、レジスタ、FPU 状態
   guest ページテーブル: モジュールが作る静的な表 (1 GiB ページ)。guest からは見えない
   EPT: 空で始め、EPT violation でマップ (VMA の権限どおり)。ページは pin せず mmu_notifier で追従
 Linux カーネル (そのまま)
@@ -31,7 +33,7 @@ Linux カーネル (そのまま)
 | 項目 | 決定 | 理由 |
 |---|---|---|
 | guest ページテーブル | モジュールが静的に作る (VA → GPA を 1 GiB ページで固定)。表は EPT 経由でのみ見え、guest の VA 空間には置かない | ランタイム側でミラーする必要がなく、guest が書き換えられない。保護は EPT だけで行う |
-| GPA の割り当て | MAXPHYADDR=46 なので VA(47bit) をそのまま GPA にできない。512 GiB 単位のスロット 127 個を vCPU 作成時に配置 (低位 4TiB、バイナリ+ヒープ、スタック、mmap 領域を下へ) | Ubuntu は ASLR の幅が広く (PIE が 0x64.. など)、固定の窓では外れた |
+| GPA の割り当て | MAXPHYADDR=46 なので VA(47bit) をそのまま GPA にできない。512 GiB 単位のスロット 127 個を VM 作成時に配置 (低位 4TiB、バイナリ+ヒープ、スタック、mmap 領域を下へ) | Ubuntu は ASLR の幅が広く (PIE が 0x64.. など)、固定の窓では外れた |
 | syscall | guest は EFER.SCE=0。SYSCALL は #UD で exit し、RUN が user に戻る。libpv が実行して再入 | sys_call_table に触れない。シグナルや exit も素直に動く |
 | arch_prctl(FS/GS) | libpv がエミュレート (guest の FS/GS base だけ変える) | ホスト側スレッドの TLS を壊さない |
 | fork/clone | -ENOSYS | M3 ではスレッド/子プロセス非対応 |
@@ -51,7 +53,7 @@ Linux カーネル (そのまま)
 | 項目 | 決定 | 理由 |
 |---|---|---|
 | ページの参照 | EPT の leaf は参照を持たない (pin しない) | COW、ページ回収、THP の collapse を妨げない |
-| 無効化 | `invalidate_range_start` で範囲の leaf を消し、その EPTP を使った CPU に INVEPT の IPI を送り、完了を待ってから戻る | カーネルがページを変更・解放する前に、古い変換をなくす |
+| 無効化 | `invalidate_range_start` で範囲の leaf を消し、その EPTP を使った CPU に INVEPT の IPI を送り、`mmu_lock` を持ったまま完了を待つ | カーネルがページを変更・解放する前に、古い変換をなくす。ロックの外で待つと、範囲の重なる別の無効化が「もう消えている」と見て、INVEPT の完了前に戻ってしまう |
 | フォールトとの競合 | ページを調べる前に `mmu_seq` を読み、`mmu_lock` の中で再確認する。無効化が進行中か完了済みなら何も入れずに guest を再実行 | 調べた後に解放されたページを入れない |
 | entry との競合 | entry 側は `ept_used` を立ててからバリア、無効化側は leaf を消してからバリア | IPI が届くか、新しい EPT を見るかのどちらかになる |
 | 書き込み権 | 書き込みとして調べたページ、またはホスト側で既に書き込み可能なページだけ W を付ける | COW とファイルの dirty 管理を壊さない |
@@ -77,6 +79,15 @@ guest に使わせないので、対象アプリを guest ring 3 で動かす。
 - 別案 (B): 監視側を guest ring 0 に置き、ページテーブルの U ビットで守る (Dune の sandbox と同じ)。
   IDT / TSS / syscall 入口が必要になるので、XoM では採らない。対象アプリ側は変えずに後から移れる。
 
+### pv_vm と pv_vcpu の分離
+
+- fd は 2 段: `/dev/procvisor` → VM fd (`CREATE_VM`) → vCPU fd (`CREATE_VCPU`)。vCPU は VM の参照を持つので、
+  VM fd を先に閉じてもよい。どちらも作成者と同じ mm のタスクからしか使えない (fork した子では EPERM)。
+- EPT テーブルの確保はロックなし。0 埋めしたページを cmpxchg で公開し、負けた側は解放する。
+- 権限が増えるだけの差し替えは、フォールトした vCPU が次の entry 前に INVEPT する。他の CPU は最悪でも
+  1 回余分にフォールトするだけ。ページが変わる、または権限が減る差し替えは、全 CPU に IPI で INVEPT する。
+- 今はホスト側で作ったスレッドがそれぞれ vCPU を持つ形だけ。guest からの clone は M6 まで -ENOSYS。
+
 ## マイルストーン
 
 | # | 内容 | 完了条件 |
@@ -87,7 +98,7 @@ guest に使わせないので、対象アプリを guest ring 3 で動かす。
 | M3 | syscall 中継 | guest から `write(1, ...)` が出力される (済) |
 | M4 | EPT の遅延作成と mmu_notifier | malloc / mmap / munmap を繰り返すテストが通る (済) |
 | M4.1 | 対象を guest ring 3 へ、execve / execveat の拒否 | 特権命令が #GP で止まる (済) |
-| M4.2 | `pv_vm` (mm ごと) と `pv_vcpu` (スレッドごと) の分離 | M3 / M4 のテストが通る |
+| M4.2 | `pv_vm` (mm ごと) と `pv_vcpu` (スレッドごと) の分離 | M3 / M4 のテストと、複数 vCPU のテスト (`tests/smp.sh`) が通る (済) |
 | M4.3 | `pv-run`: 独立したランタイムが対象プログラムを起動し、自分の領域を EPT から隠す | guest からランタイムに触れると MEMFAULT |
 | M5 | XoM。コードを読める syscall (`write(fd, code)`、`/proc/self/mem` など) の対策を含む | コード読み出しで違反を検出、通常実行は継続 |
 | M6 | fork / exec の継承、スレッド、シグナル | 子プロセスと exec 後も VM 内で動く |

@@ -3,6 +3,7 @@
 #define PV_EPT_H
 
 #include <linux/types.h>
+#include <linux/atomic.h>
 #include <linux/bits.h>
 
 #define PV_EPT_R		BIT_ULL(0)
@@ -14,20 +15,20 @@
 #define PV_EPT_ADDR_MASK	GENMASK_ULL(51, 12)
 
 /*
- * Leaves hold no page reference: the vCPU's mmu_notifier zaps them before
+ * Leaves hold no page reference: the VM's mmu_notifier zaps them before
  * the kernel can free or change the page behind them (as KVM does).
  */
 struct pv_ept {
 	struct page *root;
 	u64 eptp;
-	unsigned long tables;		/* non-root table pages */
+	atomic_long_t tables;		/* non-root table pages */
 	unsigned long mapped;		/* present leaves */
 };
 
 int pv_ept_init(struct pv_ept *ept);
 /*
  * Allocate the tables down to @gpa's leaf and return the leaf slot. Sleeps;
- * one caller at a time. Tables are only freed by pv_ept_destroy(), so the
+ * callers may run in parallel. Tables are only freed by pv_ept_destroy(), so the
  * slot stays valid; read or write the leaf only under the owner's lock.
  */
 u64 *pv_ept_prepare(struct pv_ept *ept, u64 gpa);

@@ -32,13 +32,18 @@ struct pv_test_run {
 };
 
 /*
- * M3: vCPU. PV_IOC_CREATE_VCPU on /dev/procvisor returns a vCPU fd bound to
- * the caller's address space. PV_IOC_RUN on that fd runs the guest (the
- * process's own code, at guest CPL3) from regs until something needs user
- * space: a SYSCALL, a VMCALL, a fault, a pending signal.
+ * VM and vCPUs. PV_IOC_CREATE_VM on /dev/procvisor returns a VM fd bound to
+ * the caller's address space: the EPT and what else the process's threads
+ * share. PV_IOC_CREATE_VCPU on the VM fd returns a vCPU fd, one per thread;
+ * it keeps the VM alive even if the VM fd is closed. Both only work for tasks
+ * that share the creator's address space (EPERM in a forked child).
+ *
+ * PV_IOC_RUN on a vCPU fd runs the guest (the process's own code, at guest
+ * CPL3) from regs until something needs user space: a SYSCALL, a VMCALL, a
+ * fault, a pending signal.
  *
  * The guest sees the process's memory at the same virtual addresses, but
- * only in the 512 GiB slots chosen when the vCPU was created (low 4 TiB,
+ * only in the 512 GiB slots chosen when the VM was created (low 4 TiB,
  * binary and heap, stack, and the mmap area down from mmap_base, up to 127
  * slots). Anything else raises #PF (PV_EXIT_EXCEPTION, vector 14).
  */
@@ -76,11 +81,14 @@ struct pv_run {
 struct pv_vcpu_stats {
 	__u64 runs, exits, syscalls, hypercalls, intr_exits, nmi_exits, cpuid_exits;
 	__u64 migrations;
+};
+
+struct pv_vm_stats {
 	__u64 ept_faults;	/* leaves installed */
 	__u64 pfnmap_faults;	/* ... of them VM_PFNMAP (vvar) */
 	__u64 fault_retries;	/* raced with an invalidation, guest refaults */
-	__u64 spurious_faults;	/* mapping already fine: stale TLB */
-	__u64 invalidations;	/* mmu_notifier ranges that hit this vCPU's slots */
+	__u64 spurious_faults;	/* already mapped: stale TLB, or another vCPU was faster */
+	__u64 invalidations;	/* mmu_notifier ranges that hit mapped pages */
 	__u64 zapped_pages;
 	__u64 mapped_pages;	/* now */
 	__u64 ept_tables;	/* now */
@@ -91,10 +99,13 @@ struct pv_vcpu_stats {
 #define PV_IOC_VMX_DISABLE	_IO(PV_IOC_MAGIC, 0x02)
 #define PV_IOC_STATUS		_IOR(PV_IOC_MAGIC, 0x03, struct pv_status)
 #define PV_IOC_TEST_RUN		_IOWR(PV_IOC_MAGIC, 0x10, struct pv_test_run)
-#define PV_IOC_CREATE_VCPU	_IO(PV_IOC_MAGIC, 0x20)		/* returns a vCPU fd */
-/* on a vCPU fd */
-#define PV_IOC_RUN		_IOWR(PV_IOC_MAGIC, 0x21, struct pv_run)
+#define PV_IOC_CREATE_VM	_IO(PV_IOC_MAGIC, 0x20)		/* returns a VM fd */
+/* on a VM fd */
+#define PV_IOC_CREATE_VCPU	_IO(PV_IOC_MAGIC, 0x21)		/* returns a vCPU fd */
 #define PV_IOC_FLUSH		_IO(PV_IOC_MAGIC, 0x22)		/* drop all guest mappings (debug) */
-#define PV_IOC_VCPU_STATS	_IOR(PV_IOC_MAGIC, 0x23, struct pv_vcpu_stats)
+#define PV_IOC_VM_STATS		_IOR(PV_IOC_MAGIC, 0x23, struct pv_vm_stats)
+/* on a vCPU fd */
+#define PV_IOC_RUN		_IOWR(PV_IOC_MAGIC, 0x30, struct pv_run)
+#define PV_IOC_VCPU_STATS	_IOR(PV_IOC_MAGIC, 0x31, struct pv_vcpu_stats)
 
 #endif /* PV_IOCTL_H */

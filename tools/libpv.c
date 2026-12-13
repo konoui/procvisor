@@ -102,14 +102,15 @@ static void handle_syscall(struct pv_ctx *c, struct pv_vcpu_regs *r)
 	c->syscalls++;
 }
 
-int pv_open(struct pv_ctx *c)
+/* Takes over @vm. */
+static int open_vcpu(struct pv_ctx *c, int vm)
 {
 	memset(c, 0, sizeof(*c));
+	c->vm = vm;
 	c->vcpu = -1;
-	c->dev = open("/dev/procvisor", O_RDWR | O_CLOEXEC);
-	if (c->dev < 0)
+	if (vm < 0)
 		return -1;
-	c->vcpu = ioctl(c->dev, PV_IOC_CREATE_VCPU);
+	c->vcpu = ioctl(vm, PV_IOC_CREATE_VCPU);
 	if (c->vcpu < 0)
 		goto fail;
 	c->stack_size = PV_STACK_SIZE;
@@ -125,16 +126,37 @@ fail:
 	return -1;
 }
 
+int pv_open(struct pv_ctx *c)
+{
+	int dev = open("/dev/procvisor", O_RDWR | O_CLOEXEC), vm = -1, err;
+
+	if (dev >= 0) {
+		vm = ioctl(dev, PV_IOC_CREATE_VM);
+		err = errno;
+		close(dev);
+		errno = err;
+	}
+	return open_vcpu(c, vm);
+}
+
+int pv_open_vcpu(struct pv_ctx *c, const struct pv_ctx *vm)
+{
+	return open_vcpu(c, fcntl(vm->vm, F_DUPFD_CLOEXEC, 0));
+}
+
 void pv_close(struct pv_ctx *c)
 {
+	int err = errno;
+
 	if (c->stack && c->stack != MAP_FAILED)
 		munmap(c->stack, c->stack_size);
 	if (c->vcpu >= 0)
 		close(c->vcpu);
-	if (c->dev >= 0)
-		close(c->dev);
+	if (c->vm >= 0)
+		close(c->vm);
 	c->stack = NULL;
-	c->vcpu = c->dev = -1;
+	c->vcpu = c->vm = -1;
+	errno = err;
 }
 
 int pv_call(struct pv_ctx *c, long (*fn)(void *), void *arg, long *ret)
@@ -179,9 +201,11 @@ int pv_call(struct pv_ctx *c, long (*fn)(void *), void *arg, long *ret)
 	}
 }
 
-int pv_stats(struct pv_ctx *c, struct pv_vcpu_stats *st)
+int pv_get_stats(struct pv_ctx *c, struct pv_stats *st)
 {
-	return ioctl(c->vcpu, PV_IOC_VCPU_STATS, st);
+	if (ioctl(c->vcpu, PV_IOC_VCPU_STATS, &st->cpu))
+		return -1;
+	return ioctl(c->vm, PV_IOC_VM_STATS, &st->vm);
 }
 
 const char *pv_exit_name(unsigned int exit)
@@ -204,12 +228,17 @@ void pv_print_exit(FILE *f, const struct pv_run *r)
 		(unsigned long long)r->regs.rip, (unsigned long long)r->regs.rsp);
 }
 
-void pv_print_stats(FILE *f, const struct pv_vcpu_stats *s)
+void pv_print_stats(FILE *f, const struct pv_stats *st)
 {
-	fprintf(f, "PV_STATS runs=%llu exits=%llu syscalls=%llu hypercalls=%llu intr=%llu nmi=%llu "
-		"cpuid=%llu migrations=%llu ept_faults=%llu pfnmap=%llu retries=%llu spurious=%llu "
+	const struct pv_vcpu_stats *c = &st->cpu;
+	const struct pv_vm_stats *m = &st->vm;
+
+	fprintf(f, "PV_STATS vcpu: runs=%llu exits=%llu syscalls=%llu hypercalls=%llu intr=%llu "
+		"nmi=%llu cpuid=%llu migrations=%llu\n",
+		c->runs, c->exits, c->syscalls, c->hypercalls, c->intr_exits, c->nmi_exits,
+		c->cpuid_exits, c->migrations);
+	fprintf(f, "PV_STATS vm: ept_faults=%llu pfnmap=%llu retries=%llu spurious=%llu "
 		"invalidations=%llu zapped=%llu mapped=%llu tables=%llu\n",
-		s->runs, s->exits, s->syscalls, s->hypercalls, s->intr_exits, s->nmi_exits,
-		s->cpuid_exits, s->migrations, s->ept_faults, s->pfnmap_faults, s->fault_retries,
-		s->spurious_faults, s->invalidations, s->zapped_pages, s->mapped_pages, s->ept_tables);
+		m->ept_faults, m->pfnmap_faults, m->fault_retries, m->spurious_faults,
+		m->invalidations, m->zapped_pages, m->mapped_pages, m->ept_tables);
 }
