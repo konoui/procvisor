@@ -5,7 +5,7 @@
 1 つの Linux プロセスだけを VMX non-root で動かし、そのプロセス専用の EPT で
 コードページを execute-only にする (Readactor 型 XoM)。ホストの他のプロセスには影響させない。
 
-## 全体像 (Dune 方式、M3 時点)
+## 全体像 (Dune 方式、M4 時点)
 
 ```
 対象プロセス
@@ -16,7 +16,7 @@
 pv.ko = kvm-intel.ko (host, VMX root)
   per-CPU VMXON、vCPU ごとの VMCS / EPT / VPID / FPU 状態
   guest ページテーブル: モジュールが作る静的な表 (1 GiB ページ)。guest からは見えない
-  EPT: 空で始め、EPT violation でそのページを pin してマップ (VMA の権限どおり)
+  EPT: 空で始め、EPT violation でマップ (VMA の権限どおり)。ページは pin せず mmu_notifier で追従
 Linux カーネル (そのまま)
 ```
 
@@ -29,7 +29,6 @@ Linux カーネル (そのまま)
 | syscall | guest は EFER.SCE=0。SYSCALL は #UD で exit し、RUN が user に戻る。libpv が実行して再入 | sys_call_table に触れない。シグナルや exit も素直に動く |
 | arch_prctl(FS/GS) | libpv がエミュレート (guest の FS/GS base だけ変える) | ホスト側スレッドの TLS を壊さない |
 | fork/clone | -ENOSYS | M3 ではスレッド/子プロセス非対応 |
-| EPT の同期 | munmap/mprotect/madvise/MAP_FIXED/brk 縮小のあと libpv が PV_IOC_FLUSH (全 unpin) | mmu_notifier は M4 |
 | CPU 移動 | VMCS は最後に動いた CPU に残す。別 CPU で動くときは旧 CPU で VMCLEAR (IPI) | KVM と同じ。CPU ごとに active な VMCS の一覧を持ち、offline / VMXOFF 時に VMCLEAR |
 | TLB | VMXON 直後に INVEPT/INVVPID (global)。EPT の差し替え時は、その EPTP を使った CPU に次回 entry 前に INVEPT。破棄時は IPI で INVEPT | 解放したページへの古い変換を残さない |
 | FPU | `fpu_alloc_guest_fpstate` / `fpu_swap_kvm_fpstate` / `switch_fpu_return` (KVM 用 export) | guest のベクタレジスタ状態をホスト側の C コードから守る |
@@ -39,9 +38,24 @@ Linux カーネル (そのまま)
 ### M3 時点の制約
 
 - スレッド、fork 非対応。シグナルハンドラはホスト側 (guest 外) で動く。
-- VM_IO / VM_PFNMAP の領域 (vDSO の vvar など) は未対応 (MEMFAULT)。
 - 選ばれたスロットの外の VA は #PF。
-- ページは pin したまま。mmu_notifier がないので、libpv を通らないマッピング変更には追従しない。
+
+### M4 で決めたこと (EPT の同期、KVM と同じ手順)
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| ページの参照 | EPT の leaf は参照を持たない (pin しない) | COW、ページ回収、THP の collapse を妨げない |
+| 無効化 | `invalidate_range_start` で範囲の leaf を消し、その EPTP を使った CPU に INVEPT の IPI を送り、完了を待ってから戻る | カーネルがページを変更・解放する前に、古い変換をなくす |
+| フォールトとの競合 | ページを調べる前に `mmu_seq` を読み、`mmu_lock` の中で再確認する。無効化が進行中か完了済みなら何も入れずに guest を再実行 | 調べた後に解放されたページを入れない |
+| entry との競合 | entry 側は `ept_used` を立ててからバリア、無効化側は leaf を消してからバリア | IPI が届くか、新しい EPT を見るかのどちらかになる |
+| 書き込み権 | 書き込みとして調べたページ、またはホスト側で既に書き込み可能なページだけ W を付ける | COW とファイルの dirty 管理を壊さない |
+| VM_PFNMAP | `follow_pfnmap_start` で PFN を取る。RAM は WB、それ以外は UC | vDSO (vvar) が guest 内で動き、`clock_gettime` に syscall が要らない |
+| PV_IOC_FLUSH | デバッグ用に残す。libpv は使わない | |
+
+`tests/m4.sh` の競合テストは、INVEPT を外したモジュールと、再確認を外したモジュールの両方で
+失敗することを確認済み (検査として効いている)。
+
+制約: EPT は 4 KiB 単位のみ。ホスト側が THP でも 1 ページずつフォールトする (nested で約 10 µs/ページ)。
 
 ## マイルストーン
 
@@ -51,7 +65,7 @@ Linux カーネル (そのまま)
 | M1 | per-CPU の VMXON/VMXOFF | 全 CPU で ON/OFF を繰り返しても落ちない |
 | M2 | 自プロセスを VM に入れて戻る | ioctl で VM entry し、VMCALL で戻る |
 | M3 | syscall 中継 | guest から `write(1, ...)` が出力される (済) |
-| M4 | EPT の遅延作成と mmu_notifier | malloc / mmap / munmap を繰り返すテストが通る |
+| M4 | EPT の遅延作成と mmu_notifier | malloc / mmap / munmap を繰り返すテストが通る (済) |
 | M5 | XoM | コード読み出しで違反を検出、通常実行は継続 |
 | M6 | 評価 | JIT-ROP 風 PoC を止める。nested 上なので性能は参考値 |
 

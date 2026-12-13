@@ -74,8 +74,16 @@ struct pv_run {
 };
 
 struct pv_vcpu_stats {
-	__u64 runs, exits, syscalls, hypercalls, ept_faults, intr_exits, nmi_exits;
-	__u64 cpuid_exits, migrations, flushes, pinned_pages, ept_tables;
+	__u64 runs, exits, syscalls, hypercalls, intr_exits, nmi_exits, cpuid_exits;
+	__u64 migrations;
+	__u64 ept_faults;	/* leaves installed */
+	__u64 pfnmap_faults;	/* ... of them VM_PFNMAP (vvar) */
+	__u64 fault_retries;	/* raced with an invalidation, guest refaults */
+	__u64 spurious_faults;	/* mapping already fine: stale TLB */
+	__u64 invalidations;	/* mmu_notifier ranges that hit this vCPU's slots */
+	__u64 zapped_pages;
+	__u64 mapped_pages;	/* now */
+	__u64 ept_tables;	/* now */
 };
 
 #define PV_IOC_MAGIC		0xB7
@@ -86,7 +94,7 @@ struct pv_vcpu_stats {
 #define PV_IOC_CREATE_VCPU	_IO(PV_IOC_MAGIC, 0x20)		/* returns a vCPU fd */
 /* on a vCPU fd */
 #define PV_IOC_RUN		_IOWR(PV_IOC_MAGIC, 0x21, struct pv_run)
-#define PV_IOC_FLUSH		_IO(PV_IOC_MAGIC, 0x22)		/* forget all guest mappings */
+#define PV_IOC_FLUSH		_IO(PV_IOC_MAGIC, 0x22)		/* drop all guest mappings (debug) */
 #define PV_IOC_VCPU_STATS	_IOR(PV_IOC_MAGIC, 0x23, struct pv_vcpu_stats)
 
 #endif /* PV_IOCTL_H */

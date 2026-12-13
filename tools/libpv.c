@@ -74,33 +74,6 @@ static long emulate_arch_prctl(struct pv_vcpu_regs *r)
 	}
 }
 
-/* Did the call change existing mappings? Then the guest's EPT is stale. */
-static int changes_mappings(struct pv_ctx *c, long nr, long ret, const struct pv_vcpu_regs *r)
-{
-	switch (nr) {
-	case SYS_brk: {
-		unsigned long old = c->brk;
-
-		c->brk = ret;
-		return (unsigned long)ret < old;	/* shrunk */
-	}
-	case SYS_mmap:
-		return ret >= 0 && (r->r10 & MAP_FIXED);
-	case SYS_munmap:
-	case SYS_mremap:
-	case SYS_mprotect:
-	case SYS_pkey_mprotect:
-	case SYS_madvise:
-	case SYS_process_madvise:
-	case SYS_remap_file_pages:
-	case SYS_shmat:
-	case SYS_shmdt:
-		return ret >= 0;
-	default:
-		return 0;
-	}
-}
-
 static void handle_syscall(struct pv_ctx *c, struct pv_vcpu_regs *r)
 {
 	long nr = r->rax, ret;
@@ -117,11 +90,8 @@ static void handle_syscall(struct pv_ctx *c, struct pv_vcpu_regs *r)
 		ret = -ENOSYS;		/* not supported in the guest (M3) */
 		break;
 	default:
+		/* Mapping changes reach the guest's EPT through the mmu_notifier. */
 		ret = raw_syscall6(nr, r->rdi, r->rsi, r->rdx, r->r10, r->r8, r->r9);
-		if (changes_mappings(c, nr, ret, r)) {
-			ioctl(c->vcpu, PV_IOC_FLUSH);
-			c->flushes++;
-		}
 	}
 	r->rax = ret;
 	c->syscalls++;
@@ -144,7 +114,6 @@ int pv_open(struct pv_ctx *c)
 		goto fail;
 	/* Guard page at the bottom. */
 	mprotect(c->stack, 4096, PROT_NONE);
-	c->brk = raw_syscall6(SYS_brk, 0, 0, 0, 0, 0, 0);
 	return 0;
 fail:
 	pv_close(c);
@@ -228,4 +197,14 @@ void pv_print_exit(FILE *f, const struct pv_run *r)
 		pv_exit_name(r->exit), r->exit_reason, (unsigned long long)r->qual, r->vector,
 		r->error_code, (unsigned long long)r->addr, (unsigned long long)r->gpa,
 		(unsigned long long)r->regs.rip, (unsigned long long)r->regs.rsp);
+}
+
+void pv_print_stats(FILE *f, const struct pv_vcpu_stats *s)
+{
+	fprintf(f, "PV_STATS runs=%llu exits=%llu syscalls=%llu hypercalls=%llu intr=%llu nmi=%llu "
+		"cpuid=%llu migrations=%llu ept_faults=%llu pfnmap=%llu retries=%llu spurious=%llu "
+		"invalidations=%llu zapped=%llu mapped=%llu tables=%llu\n",
+		s->runs, s->exits, s->syscalls, s->hypercalls, s->intr_exits, s->nmi_exits,
+		s->cpuid_exits, s->migrations, s->ept_faults, s->pfnmap_faults, s->fault_retries,
+		s->spurious_faults, s->invalidations, s->zapped_pages, s->mapped_pages, s->ept_tables);
 }

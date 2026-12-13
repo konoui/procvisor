@@ -330,10 +330,7 @@ static int run_all(void)
 	printf("PV_PERF first touch %.0f ns per 4KiB page\n", (t1 - t0) / 65536 * 1e9);
 
 	if (!pv_stats(&c, &st))
-		printf("PV_STATS runs=%llu exits=%llu syscalls=%llu ept_faults=%llu intr=%llu nmi=%llu "
-		       "cpuid=%llu migrations=%llu flushes=%llu pinned=%llu tables=%llu\n",
-		       st.runs, st.exits, st.syscalls, st.ept_faults, st.intr_exits, st.nmi_exits,
-		       st.cpuid_exits, st.migrations, st.flushes, st.pinned_pages, st.ept_tables);
+		pv_print_stats(stdout, &st);
 	pv_close(&c);
 	printf("PV_M3 %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
 	return failures ? 1 : 0;

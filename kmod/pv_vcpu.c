@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * M3: run the calling process's own code in VMX non-root (guest CPL0).
+ * M3/M4: run the calling process's own code in VMX non-root (guest CPL0).
  *
  * Memory: the guest page table, built here and kept out of the guest's reach,
  * maps the process's virtual addresses 1:1 (guest VA == process VA) but onto
  * guest-physical addresses chosen per 512 GiB slot: MAXPHYADDR is 46 on the
  * target, so only 127 of the 256 user slots fit. They are picked when the
  * vCPU is created from the process's layout (low addresses, binary and heap,
- * stack, then as much of the mmap area as fits). The EPT starts empty; on an EPT violation
- * the page backing that VA is pinned and mapped with the VMA's permissions.
- * User space calls PV_IOC_FLUSH after munmap/mprotect & co. (M4 replaces that
- * with an mmu_notifier.)
+ * stack, then as much of the mmap area as fits). The EPT starts empty; on an
+ * EPT violation the page behind that VA is looked up and mapped with the
+ * VMA's permissions, writable only if it was looked up for write (so COW and
+ * dirty tracking keep working). No page reference is kept: an mmu_notifier on
+ * the process's mm zaps the leaves and INVEPTs before the kernel changes or
+ * frees a page, and the fault path retries if an invalidation ran meanwhile
+ * (mmu_seq; the same protocol as KVM).
  *
  * System calls: the guest runs with EFER.SCE=0, so SYSCALL raises #UD, which
  * exits; PV_IOC_RUN returns to user space, which performs the call and runs
@@ -30,6 +33,7 @@
 #include <linux/gfp.h>
 #include <linux/idr.h>
 #include <linux/mm.h>
+#include <linux/mmu_notifier.h>
 #include <linux/mutex.h>
 #include <linux/preempt.h>
 #include <linux/sched.h>
@@ -37,6 +41,7 @@
 #include <linux/sched/signal.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/uaccess.h>
 #include <asm/cpufeature.h>
 #include <asm/debugreg.h>
@@ -93,7 +98,14 @@ struct pv_vcpu {
 	struct pv_loaded_vmcs lv;
 	struct page *vmcs, *msr_bitmap;
 	struct page *gpt[PV_GPT_PAGES];
-	struct pv_ept ept;
+	struct pv_ept ept;		/* leaves: under mmu_lock */
+	spinlock_t mmu_lock;
+	struct mmu_notifier mn;
+	bool mn_registered;
+	bool mm_dead;			/* ->release ran */
+	unsigned long mmu_seq;		/* bumped at the end of every invalidation */
+	int mmu_in_progress;		/* invalidations between start and end ... */
+	u64 inv_start, inv_end;		/* ... and the union of their ranges */
 	u16 slot_va[PV_GPA_SLOTS];	/* GPA slot -> VA slot (PML4 index), PV_NO_SLOT */
 	u16 va_slot[PV_VA_SLOTS];	/* VA slot -> GPA slot, PV_NO_SLOT */
 	unsigned int nr_slots;
@@ -111,8 +123,6 @@ struct pv_vcpu {
 	struct pv_regs gpr;
 	u64 rip, rsp, rflags, fs_base, gs_base;
 	unsigned int dirty;
-	u64 last_fault_gpa;
-	unsigned int same_fault;
 
 	struct pv_vcpu_stats stats;
 };
@@ -176,8 +186,7 @@ static void pv_choose_slots(struct pv_vcpu *v, struct mm_struct *mm)
 static int pv_vcpu_build_memory(struct pv_vcpu *v)
 {
 	u64 *pml4;
-	int i, k, j, ret;
-	bool replaced;
+	int i, k, j;
 
 	pv_choose_slots(v, current->mm);
 	for (i = 0; i < PV_GPT_PAGES; i++) {
@@ -198,11 +207,12 @@ static int pv_vcpu_build_memory(struct pv_vcpu *v)
 
 	/* The page tables are reachable through the EPT but not through themselves. */
 	for (i = 0; i < PV_GPT_PAGES; i++) {
-		ret = pv_ept_set(&v->ept, PV_GPA_INTERNAL + (u64)i * PAGE_SIZE,
-				 page_to_phys(v->gpt[i]) | PV_EPT_R | PV_EPT_W | PV_EPT_MT_WB,
-				 &replaced);
-		if (ret)
-			return ret;
+		u64 *slot = pv_ept_prepare(&v->ept, PV_GPA_INTERNAL + (u64)i * PAGE_SIZE);
+
+		if (IS_ERR(slot))
+			return PTR_ERR(slot);
+		pv_ept_install(&v->ept, slot,
+			       page_to_phys(v->gpt[i]) | PV_EPT_R | PV_EPT_W | PV_EPT_MT_WB);
 	}
 	return 0;
 }
@@ -409,6 +419,11 @@ static int pv_vcpu_enter(struct pv_vcpu *v, struct pv_exit_info *ex)
 		goto out;
 
 	cpumask_set_cpu(cpu, v->ept_used);
+	/*
+	 * Pairs with smp_mb() in pv_vcpu_flush_tlb(): either the notifier sees
+	 * this CPU in ept_used and INVEPTs here, or the guest sees its zap.
+	 */
+	smp_mb__after_atomic();
 	if (cpumask_test_and_clear_cpu(cpu, v->ept_stale))
 		pv_invept(VMX_EPT_EXTENT_CONTEXT, v->ept.eptp);
 	if (test_thread_flag(TIF_NEED_FPU_LOAD))
@@ -449,17 +464,137 @@ out:
 
 /* ---- exits ----------------------------------------------------------------- */
 
+/* Drop leaves for [start, end) of the process's VA. mmu_lock held. */
+static unsigned long pv_vcpu_zap_va(struct pv_vcpu *v, u64 start, u64 end)
+{
+	unsigned long n = 0, slot;
+
+	for (slot = start >> PV_SLOT_SHIFT;
+	     slot < PV_VA_SLOTS && ((u64)slot << PV_SLOT_SHIFT) < end; slot++) {
+		u64 base = (u64)slot << PV_SLOT_SHIFT;
+		u64 lo = max(start, base), hi = min(end, base + (1ULL << PV_SLOT_SHIFT));
+		u64 gpa;
+
+		if (v->va_slot[slot] == PV_NO_SLOT)
+			continue;
+		gpa = (u64)v->va_slot[slot] << PV_SLOT_SHIFT;
+		n += pv_ept_zap(&v->ept, gpa + (lo - base), gpa + (hi - base));
+	}
+	return n;
+}
+
+/*
+ * After a zap: no CPU may keep translations into the zapped pages when this
+ * returns. A CPU in guest mode takes the IPI as a VM exit; one about to enter
+ * takes it right after entry. IRQs on, no sleeping.
+ */
+static void pv_vcpu_flush_tlb(struct pv_vcpu *v)
+{
+	smp_mb();	/* see pv_vcpu_enter() */
+	pv_invept_on_cpus(v->ept_used, v->ept.eptp);
+}
+
+static int pv_mn_invalidate_range_start(struct mmu_notifier *mn,
+					const struct mmu_notifier_range *range)
+{
+	struct pv_vcpu *v = container_of(mn, struct pv_vcpu, mn);
+	unsigned long n;
+
+	spin_lock(&v->mmu_lock);
+	if (!v->mmu_in_progress++) {
+		v->inv_start = range->start;
+		v->inv_end = range->end;
+	} else {
+		v->inv_start = min_t(u64, v->inv_start, range->start);
+		v->inv_end = max_t(u64, v->inv_end, range->end);
+	}
+	n = pv_vcpu_zap_va(v, range->start, range->end);
+	if (n) {
+		v->stats.invalidations++;
+		v->stats.zapped_pages += n;
+	}
+	spin_unlock(&v->mmu_lock);
+
+	if (n)
+		pv_vcpu_flush_tlb(v);
+	return 0;
+}
+
+static void pv_mn_invalidate_range_end(struct mmu_notifier *mn,
+				       const struct mmu_notifier_range *range)
+{
+	struct pv_vcpu *v = container_of(mn, struct pv_vcpu, mn);
+
+	spin_lock(&v->mmu_lock);
+	/* A fault that looked the page up before this point must retry. */
+	v->mmu_seq++;
+	WARN_ON_ONCE(--v->mmu_in_progress < 0);
+	spin_unlock(&v->mmu_lock);
+}
+
+/* The mm is going away (exit_mmap) or the notifier is being unregistered. */
+static void pv_mn_release(struct mmu_notifier *mn, struct mm_struct *mm)
+{
+	struct pv_vcpu *v = container_of(mn, struct pv_vcpu, mn);
+	unsigned long n;
+
+	spin_lock(&v->mmu_lock);
+	v->mm_dead = true;
+	n = pv_vcpu_zap_va(v, 0, ~0ULL);
+	v->stats.zapped_pages += n;
+	spin_unlock(&v->mmu_lock);
+	if (n)
+		pv_vcpu_flush_tlb(v);
+}
+
+static const struct mmu_notifier_ops pv_mn_ops = {
+	.release = pv_mn_release,
+	.invalidate_range_start = pv_mn_invalidate_range_start,
+	.invalidate_range_end = pv_mn_invalidate_range_end,
+};
+
+/* A VM_IO / VM_PFNMAP page, e.g. the vDSO's vvar. mmap_lock held for read. */
+static int pv_follow_pfnmap(struct mm_struct *mm, struct vm_area_struct *vma, u64 va,
+			    bool write, u64 *pa, bool *writable)
+{
+	struct follow_pfnmap_args args = { .vma = vma, .address = va };
+	bool unlocked = false;
+
+	if (follow_pfnmap_start(&args)) {
+		if (fixup_user_fault(mm, va, write ? FAULT_FLAG_WRITE : 0, &unlocked))
+			return -EFAULT;
+		if (unlocked)
+			return -EAGAIN;		/* @vma may be stale; let the guest refault */
+		if (follow_pfnmap_start(&args))
+			return -EFAULT;
+	}
+	*pa = (u64)args.pfn << PAGE_SHIFT;
+	*writable = args.writable;
+	follow_pfnmap_end(&args);
+	return write && !*writable ? -EFAULT : 0;
+}
+
+/*
+ * Map the page behind @va. Returns 0 (mapped, or the guest should simply
+ * refault), -EFAULT if the process may not access it, or another errno.
+ */
 static int pv_vcpu_ept_fault(struct pv_vcpu *v, u64 gpa, u64 va, bool write, bool fetch)
 {
 	struct mm_struct *mm = v->mm;
 	struct vm_area_struct *vma;
-	unsigned long flags;
-	unsigned int gup;
-	struct page *page;
-	bool replaced;
-	long n;
-	u64 perm;
-	int ret;
+	struct page *page = NULL;
+	unsigned long flags, seq;
+	bool writable = false, pfnmap, fix_tlb = false;
+	u64 *slot, perm, need, cur, pa, mt = PV_EPT_MT_WB;
+	long n = 1;
+	int ret = 0;
+
+	slot = pv_ept_prepare(&v->ept, gpa);
+	if (IS_ERR(slot))
+		return PTR_ERR(slot);
+
+	seq = READ_ONCE(v->mmu_seq);
+	smp_rmb();	/* read the sequence before looking the page up */
 
 	mmap_read_lock(mm);
 	vma = find_vma(mm, va);
@@ -468,38 +603,65 @@ static int pv_vcpu_ept_fault(struct pv_vcpu *v, u64 gpa, u64 va, bool write, boo
 		return -EFAULT;
 	}
 	flags = vma->vm_flags;
-	if ((flags & (VM_IO | VM_PFNMAP)) ||			/* not supported yet */
-	    (write && !(flags & VM_WRITE)) || (fetch && !(flags & VM_EXEC)) ||
+	if ((write && !(flags & VM_WRITE)) || (fetch && !(flags & VM_EXEC)) ||
 	    (!write && !fetch && !(flags & VM_READ))) {
 		mmap_read_unlock(mm);
 		return -EFAULT;
 	}
-	/*
-	 * Writable VMAs are pinned for write even on a read fault, so that the
-	 * page is the final one (no zero page or COW page to diverge from).
-	 */
-	gup = (flags & VM_WRITE) ? FOLL_WRITE : 0;
-	n = pin_user_pages(va & PAGE_MASK, 1, gup | FOLL_LONGTERM, &page);
-	if (n != 1)	/* e.g. writable shared file mappings refuse FOLL_LONGTERM */
-		n = pin_user_pages(va & PAGE_MASK, 1, gup, &page);
+	pfnmap = flags & (VM_IO | VM_PFNMAP);
+	va &= PAGE_MASK;
+	if (pfnmap) {
+		ret = pv_follow_pfnmap(mm, vma, va, write, &pa, &writable);
+	} else if (write) {
+		n = get_user_pages(va, 1, FOLL_WRITE, &page);
+		writable = true;
+	} else if ((flags & VM_WRITE) && get_user_page_fast_only(va, FOLL_WRITE, &page)) {
+		writable = true;	/* already writable in the host: saves a later fault */
+	} else {
+		n = get_user_pages(va, 1, 0, &page);
+	}
 	mmap_read_unlock(mm);
+
+	if (ret == -EAGAIN)
+		return 0;
+	if (ret)
+		return ret;
 	if (n != 1)
 		return n == -ENOMEM ? -ENOMEM : -EFAULT;
+	if (!pfnmap)
+		pa = page_to_phys(page);
+	else if (!pfn_valid(pa >> PAGE_SHIFT))
+		mt = PV_EPT_MT_UC;	/* device memory */
 
 	perm = PV_EPT_R;
-	if (flags & VM_WRITE)
+	if (writable && (flags & VM_WRITE))
 		perm |= PV_EPT_W;
 	if (flags & VM_EXEC)
 		perm |= PV_EPT_X;
-	ret = pv_ept_set(&v->ept, gpa & PAGE_MASK,
-			 page_to_phys(page) | perm | PV_EPT_MT_WB | PV_EPT_PINNED, &replaced);
-	if (ret) {
-		unpin_user_page(page);
-		return ret;
+	need = write ? PV_EPT_W : fetch ? PV_EPT_X : PV_EPT_R;
+
+	spin_lock(&v->mmu_lock);
+	if (v->mm_dead || v->mmu_seq != seq ||
+	    (v->mmu_in_progress && va < v->inv_end && va + PAGE_SIZE > v->inv_start)) {
+		v->stats.fault_retries++;	/* the page may be stale: refault */
+	} else {
+		cur = READ_ONCE(*slot);
+		if ((cur & need) && (cur & PV_EPT_ADDR_MASK) == pa) {
+			v->stats.spurious_faults++;
+			fix_tlb = true;
+		} else {
+			fix_tlb = pv_ept_install(&v->ept, slot, pa | perm | mt);
+			v->stats.ept_faults++;
+			if (pfnmap)
+				v->stats.pfnmap_faults++;
+		}
 	}
-	if (replaced)
+	spin_unlock(&v->mmu_lock);
+
+	if (page)
+		put_page(page);		/* the notifier keeps the mapping valid from here */
+	if (fix_tlb)
 		cpumask_copy(v->ept_stale, v->ept_used);
-	v->stats.ept_faults++;
 	return 0;
 }
 
@@ -538,9 +700,6 @@ static int pv_vcpu_handle_exit(struct pv_vcpu *v, struct pv_exit_info *ex, struc
 		run->exit = PV_EXIT_FAILED_ENTRY;
 		return 1;
 	}
-	if (basic != EXIT_REASON_EPT_VIOLATION)
-		v->same_fault = 0;
-
 	switch (basic) {
 	case EXIT_REASON_EXTERNAL_INTERRUPT:
 		v->stats.intr_exits++;
@@ -593,16 +752,6 @@ static int pv_vcpu_handle_exit(struct pv_vcpu *v, struct pv_exit_info *ex, struc
 			return 1;
 		}
 		run->addr = va;
-		/* A mapping that does not satisfy the access would loop forever. */
-		if (ex->gpa >> PAGE_SHIFT == v->last_fault_gpa >> PAGE_SHIFT) {
-			if (++v->same_fault > 2) {
-				run->exit = PV_EXIT_MEMFAULT;
-				return 1;
-			}
-		} else {
-			v->last_fault_gpa = ex->gpa;
-			v->same_fault = 0;
-		}
 		ret = pv_vcpu_ept_fault(v, ex->gpa, va, ex->qual & EPT_VIOLATION_ACC_WRITE,
 					ex->qual & EPT_VIOLATION_ACC_INSTR);
 		if (ret == -EFAULT) {
@@ -748,9 +897,10 @@ static long pv_vcpu_flush(struct pv_vcpu *v)
 	if (current->mm != v->mm)
 		return -EPERM;
 	mutex_lock(&v->lock);
-	pv_ept_clear_below(&v->ept, PV_GPA_INTERNAL);
-	cpumask_copy(v->ept_stale, v->ept_used);
-	v->stats.flushes++;
+	spin_lock(&v->mmu_lock);
+	pv_ept_zap(&v->ept, 0, PV_GPA_INTERNAL);
+	spin_unlock(&v->mmu_lock);
+	pv_vcpu_flush_tlb(v);
 	mutex_unlock(&v->lock);
 	return 0;
 }
@@ -767,9 +917,11 @@ static long pv_vcpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		return pv_vcpu_flush(v);
 	case PV_IOC_VCPU_STATS:
 		mutex_lock(&v->lock);
+		spin_lock(&v->mmu_lock);
 		st = v->stats;
-		st.pinned_pages = v->ept.pinned;
+		st.mapped_pages = v->ept.mapped - PV_GPT_PAGES;	/* minus guest page tables */
 		st.ept_tables = v->ept.tables;
+		spin_unlock(&v->mmu_lock);
 		mutex_unlock(&v->lock);
 		return copy_to_user((void __user *)arg, &st, sizeof(st)) ? -EFAULT : 0;
 	default:
@@ -781,9 +933,11 @@ static void pv_vcpu_free(struct pv_vcpu *v)
 {
 	int i;
 
+	if (v->mn_registered)		/* waits for running callbacks; calls ->release */
+		mmu_notifier_unregister(&v->mn, v->mm);
 	if (v->lv.pa)
 		pv_vmcs_release(&v->lv);
-	/* No CPU may keep translations into pages we are about to unpin/free. */
+	/* No CPU may keep translations into pages we are about to free. */
 	if (v->ept.root && cpumask_available(v->ept_used))
 		pv_invept_on_cpus(v->ept_used, v->ept.eptp);
 	pv_ept_destroy(&v->ept);
@@ -836,6 +990,7 @@ long pv_vcpu_create(void)
 		return -ENOMEM;
 	}
 	mutex_init(&v->lock);
+	spin_lock_init(&v->mmu_lock);
 	INIT_LIST_HEAD(&v->lv.node);
 	v->lv.cpu = -1;
 	v->host_cpu = -1;
@@ -871,6 +1026,11 @@ long pv_vcpu_create(void)
 	v->mm = current->mm;
 	mmgrab(v->mm);
 	v->lv.pa = page_to_phys(v->vmcs);
+	v->mn.ops = &pv_mn_ops;
+	ret = mmu_notifier_register(&v->mn, v->mm);
+	if (ret)
+		goto fail;
+	v->mn_registered = true;
 
 	fd = anon_inode_getfd("procvisor-vcpu", &pv_vcpu_fops, v, O_RDWR | O_CLOEXEC);
 	if (fd < 0) {

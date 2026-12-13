@@ -329,14 +329,15 @@ static void pv_ipi_invept(void *data)
 		pv_invept(VMX_EPT_EXTENT_CONTEXT, *(u64 *)data);
 }
 
-/* INVEPT single-context for @eptp on the online CPUs in @mask. Sleeps. */
+/*
+ * INVEPT single-context for @eptp on the online CPUs in @mask, and wait. Does
+ * not sleep (mmu_notifier callbacks may not), but needs IRQs on. A CPU that
+ * goes offline meanwhile leaves VMX operation, and VMXON invalidates
+ * everything, so missing it is harmless.
+ */
 void pv_invept_on_cpus(const struct cpumask *mask, u64 eptp)
 {
-	mutex_lock(&pv_vmx_lock);
-	cpus_read_lock();
 	on_each_cpu_mask(mask, pv_ipi_invept, &eptp, 1);
-	cpus_read_unlock();
-	mutex_unlock(&pv_vmx_lock);
 }
 
 u32 pv_vmx_revision(void)

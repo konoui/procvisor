@@ -24,8 +24,7 @@ struct pv_ctx {
 	int dev, vcpu;
 	void *stack;
 	size_t stack_size;
-	unsigned long brk;		/* last known program break */
-	unsigned long syscalls, flushes;
+	unsigned long syscalls;
 	struct pv_run last;		/* exit that ended the last failed pv_call */
 };
 
@@ -36,5 +35,6 @@ int pv_call(struct pv_ctx *c, long (*fn)(void *), void *arg, long *ret);
 int pv_stats(struct pv_ctx *c, struct pv_vcpu_stats *st);
 const char *pv_exit_name(unsigned int exit);
 void pv_print_exit(FILE *f, const struct pv_run *r);
+void pv_print_stats(FILE *f, const struct pv_vcpu_stats *st);
 
 #endif /* LIBPV_H */
