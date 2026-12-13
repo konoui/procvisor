@@ -88,8 +88,17 @@ pv_ssh() {
 	h=$(host)
 	[ "$h" != None ] || { log "instance has no public IP (state: $(inst_state))"; return 255; }
 	# The pushed key is accepted for 60 seconds, enough to open the session.
-	aws ec2-instance-connect send-ssh-public-key --region "$REGION" --instance-id "$IID" \
-		--instance-os-user ubuntu --ssh-public-key "file://$KEY.pub" >/dev/null
+	# The API now and then fails with "ServiceException"; nothing ran yet, so retry.
+	local try
+	for try in 1 2 3 4 5; do
+		if aws ec2-instance-connect send-ssh-public-key --region "$REGION" \
+			--instance-id "$IID" --instance-os-user ubuntu \
+			--ssh-public-key "file://$KEY.pub" >/dev/null; then
+			break
+		fi
+		[ "$try" -lt 5 ] || return 255
+		sleep 3
+	done
 	# ${a[@]+...}: an empty array is "unbound" under set -u in macOS bash 3.2.
 	ssh ${tty[@]+"${tty[@]}"} -i "$KEY" -o IdentitiesOnly=yes -o UserKnownHostsFile="$KH" \
 		-o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \
