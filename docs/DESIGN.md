@@ -5,11 +5,17 @@
 1 つの Linux プロセスだけを VMX non-root で動かし、そのプロセス専用の EPT で
 コードページを execute-only にする (Readactor 型 XoM)。ホストの他のプロセスには影響させない。
 
-## 全体像 (Dune 方式、M4 時点)
+## 守る範囲
+
+- 対象は「正規のプログラムだが脆弱性がある」プロセス。最初から悪意のあるコードを閉じ込める
+  汎用サンドボックスは目標にしない (syscall の全面的な制限が必要で、別の規模になる)。
+- 対応できない経路は拒否する。VM の外で動き出す経路 (fork / clone / execve) は、継承を実装するまで -ENOSYS。
+
+## 全体像 (M4 時点)
 
 ```
 対象プロセス
-  [guest CPL0] アプリのコード + libc (VA はプロセスと同じ)
+  [guest ring 3] アプリのコード + libc (VA はプロセスと同じ)
       SYSCALL -> #UD (EFER.SCE=0) -> VM exit
   [host ring 3] libpv (tools/libpv.c): syscall を代わりに実行して RUN に戻る
 -------------------------------------------- ioctl(PV_IOC_RUN)
@@ -32,8 +38,8 @@ Linux カーネル (そのまま)
 | CPU 移動 | VMCS は最後に動いた CPU に残す。別 CPU で動くときは旧 CPU で VMCLEAR (IPI) | KVM と同じ。CPU ごとに active な VMCS の一覧を持ち、offline / VMXOFF 時に VMCLEAR |
 | TLB | VMXON 直後に INVEPT/INVVPID (global)。EPT の差し替え時は、その EPTP を使った CPU に次回 entry 前に INVEPT。破棄時は IPI で INVEPT | 解放したページへの古い変換を残さない |
 | FPU | `fpu_alloc_guest_fpstate` / `fpu_swap_kvm_fpstate` / `switch_fpu_return` (KVM 用 export) | guest のベクタレジスタ状態をホスト側の C コードから守る |
-| VM exit で壊れるホスト状態 | GDT limit、DS/ES、DEBUGCTL、TSS limit、KERNEL_GS_BASE (guest の SWAPGS)、PKRU を RUN の終わりに戻す | |
-| guest の特権命令 | CR/MSR/IO/HLT/INVLPG/LGDT/WBINVD/MOV DR/CR8 などはすべて exit させ PV_EXIT_UNHANDLED | CPL0 で動かすので、ホストに影響する操作は全部止める |
+| VM exit で壊れるホスト状態 | GDT limit、DS/ES、DEBUGCTL、TSS limit、PKRU を RUN の終わりに戻す | |
+| guest の特権命令 | ring 3 なので CPU が #GP にする。VMCS の exit 設定 (MSR/IO/HLT など) も残す | 次節を参照 |
 
 ### M3 時点の制約
 
@@ -57,6 +63,20 @@ Linux カーネル (そのまま)
 
 制約: EPT は 4 KiB 単位のみ。ホスト側が THP でも 1 ページずつフォールトする (nested で約 10 µs/ページ)。
 
+### 対象は ring 3、ランタイムは VM の外 (A 案)
+
+Dune は guest ring 0 をアプリ (またはサンドボックスの監視側) に使わせるが、procvisor は ring 0 の機能を
+guest に使わせないので、対象アプリを guest ring 3 で動かす。guest ring 0 では何も動かさない。
+
+- 特権命令はネイティブと同じく #GP になり、モジュール側の止め忘れが穴になりにくい。
+- SYSCALL (#UD) と VMCALL は ring 3 からも exit するので、出入りの仕組みは変わらない。
+- TR limit は 0。ring 3 の I/O 命令は TSS の I/O ビットマップを参照するため、limit を残すと
+  プロセス自身のメモリ (アドレス 0 付近) を TSS として読む。
+- ランタイム (libpv) は host ring 3 のまま。同じメモリ空間にあるので ring 3 化だけでは守れない。
+  独立したバイナリ (`pv-run`) にして、その領域を EPT に載せないことで守る。
+- 別案 (B): 監視側を guest ring 0 に置き、ページテーブルの U ビットで守る (Dune の sandbox と同じ)。
+  IDT / TSS / syscall 入口が必要になるので、XoM では採らない。対象アプリ側は変えずに後から移れる。
+
 ## マイルストーン
 
 | # | 内容 | 完了条件 |
@@ -66,8 +86,12 @@ Linux カーネル (そのまま)
 | M2 | 自プロセスを VM に入れて戻る | ioctl で VM entry し、VMCALL で戻る |
 | M3 | syscall 中継 | guest から `write(1, ...)` が出力される (済) |
 | M4 | EPT の遅延作成と mmu_notifier | malloc / mmap / munmap を繰り返すテストが通る (済) |
-| M5 | XoM | コード読み出しで違反を検出、通常実行は継続 |
-| M6 | 評価 | JIT-ROP 風 PoC を止める。nested 上なので性能は参考値 |
+| M4.1 | 対象を guest ring 3 へ、execve / execveat の拒否 | 特権命令が #GP で止まる (済) |
+| M4.2 | `pv_vm` (mm ごと) と `pv_vcpu` (スレッドごと) の分離 | M3 / M4 のテストが通る |
+| M4.3 | `pv-run`: 独立したランタイムが対象プログラムを起動し、自分の領域を EPT から隠す | guest からランタイムに触れると MEMFAULT |
+| M5 | XoM。コードを読める syscall (`write(fd, code)`、`/proc/self/mem` など) の対策を含む | コード読み出しで違反を検出、通常実行は継続 |
+| M6 | fork / exec の継承、スレッド、シグナル | 子プロセスと exec 後も VM 内で動く |
+| M7 | 評価 | JIT-ROP 風 PoC を止める。nested 上なので性能は参考値 |
 
 ## ksm から引き継ぐ教訓 (最初から守る)
 

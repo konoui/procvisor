@@ -87,7 +87,12 @@ static void handle_syscall(struct pv_ctx *c, struct pv_vcpu_regs *r)
 	case SYS_fork:
 	case SYS_vfork:
 	case SYS_rt_sigreturn:
-		ret = -ENOSYS;		/* not supported in the guest (M3) */
+		ret = -ENOSYS;		/* not supported in the guest */
+		break;
+	case SYS_execve:
+	case SYS_execveat:
+		/* The new program would run outside the VM: refuse until pv-run. */
+		ret = -ENOSYS;
 		break;
 	default:
 		/* Mapping changes reach the guest's EPT through the mmu_notifier. */

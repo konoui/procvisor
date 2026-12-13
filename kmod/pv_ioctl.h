@@ -34,7 +34,7 @@ struct pv_test_run {
 /*
  * M3: vCPU. PV_IOC_CREATE_VCPU on /dev/procvisor returns a vCPU fd bound to
  * the caller's address space. PV_IOC_RUN on that fd runs the guest (the
- * process's own code, at guest CPL0) from regs until something needs user
+ * process's own code, at guest CPL3) from regs until something needs user
  * space: a SYSCALL, a VMCALL, a fault, a pending signal.
  *
  * The guest sees the process's memory at the same virtual addresses, but

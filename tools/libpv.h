@@ -5,7 +5,7 @@
  *   struct pv_ctx c;
  *   long ret;
  *   pv_open(&c);
- *   pv_call(&c, fn, arg, &ret);     // fn(arg) runs in the guest (CPL0, own EPT)
+ *   pv_call(&c, fn, arg, &ret);     // fn(arg) runs in the guest (ring 3, own EPT)
  *
  * System calls made by the guest come back here and are performed by this
  * (host) thread; arch_prctl(FS/GS) is emulated, fork/clone are refused.

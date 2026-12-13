@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * M3/M4: run the calling process's own code in VMX non-root (guest CPL0).
+ * M3/M4: run the calling process's own code in VMX non-root, ring 3.
  *
  * Memory: the guest page table, built here and kept out of the guest's reach,
  * maps the process's virtual addresses 1:1 (guest VA == process VA) but onto
@@ -17,8 +17,11 @@
  *
  * System calls: the guest runs with EFER.SCE=0, so SYSCALL raises #UD, which
  * exits; PV_IOC_RUN returns to user space, which performs the call and runs
- * the guest again. Everything privileged the guest might try exits and is
- * reported (PV_EXIT_UNHANDLED).
+ * the guest again.
+ *
+ * Privilege: the guest runs at CPL3 and nothing runs at guest CPL0 (there is
+ * no GDT, IDT or TSS in its memory). Privileged instructions raise #GP as
+ * they do natively; like every exception, that exits and is reported.
  *
  * CPU: the VMCS stays active on the CPU where it last ran; if the thread
  * moved, it is VMCLEARed there first (pv_vmcs_release()). FPU: the guest has
@@ -76,6 +79,7 @@
 
 #define PV_PTE_P	BIT_ULL(0)
 #define PV_PTE_RW	BIT_ULL(1)
+#define PV_PTE_US	BIT_ULL(2)
 #define PV_PTE_PS	BIT_ULL(7)
 
 /* ---- vCPU ---------------------------------------------------------------- */
@@ -200,9 +204,11 @@ static int pv_vcpu_build_memory(struct pv_vcpu *v)
 		u64 *pdpt = page_address(v->gpt[1 + k]);
 		u64 gpa = (u64)k << PV_SLOT_SHIFT;
 
-		pml4[v->slot_va[k]] = (PV_GPA_INTERNAL + (u64)(1 + k) * PAGE_SIZE) | PV_PTE_P | PV_PTE_RW;
+		pml4[v->slot_va[k]] = (PV_GPA_INTERNAL + (u64)(1 + k) * PAGE_SIZE) |
+				      PV_PTE_P | PV_PTE_RW | PV_PTE_US;
 		for (j = 0; j < 512; j++)
-			pdpt[j] = (gpa + (u64)j * SZ_1G) | PV_PTE_P | PV_PTE_RW | PV_PTE_PS;
+			pdpt[j] = (gpa + (u64)j * SZ_1G) | PV_PTE_P | PV_PTE_RW |
+				  PV_PTE_US | PV_PTE_PS;
 	}
 
 	/* The page tables are reachable through the EPT but not through themselves. */
@@ -294,15 +300,15 @@ static int pv_vcpu_setup_vmcs(struct pv_vcpu *v)
 	err |= pv_vmwrite(CR4_READ_SHADOW, cr4 & ~X86_CR4_VMXE);
 	err |= pv_vmwrite(GUEST_IA32_EFER, EFER_LME | EFER_LMA | EFER_NX);	/* no SCE */
 
-	err |= pv_vmwrite(GUEST_CS_SELECTOR, 0x08);
+	err |= pv_vmwrite(GUEST_CS_SELECTOR, __USER_CS);
 	err |= pv_vmwrite(GUEST_CS_BASE, 0);
 	err |= pv_vmwrite(GUEST_CS_LIMIT, 0xffffffff);
-	err |= pv_vmwrite(GUEST_CS_AR_BYTES, 0xa09b);	/* 64-bit code, DPL 0 */
+	err |= pv_vmwrite(GUEST_CS_AR_BYTES, 0xa0fb);	/* 64-bit code, DPL 3 */
 #define PV_DATA_SEG(seg)						\
 	do {								\
-		err |= pv_vmwrite(GUEST_##seg##_SELECTOR, 0x10);	\
+		err |= pv_vmwrite(GUEST_##seg##_SELECTOR, __USER_DS);	\
 		err |= pv_vmwrite(GUEST_##seg##_LIMIT, 0xffffffff);	\
-		err |= pv_vmwrite(GUEST_##seg##_AR_BYTES, 0xc093);	\
+		err |= pv_vmwrite(GUEST_##seg##_AR_BYTES, 0xc0f3);	\
 	} while (0)
 	PV_DATA_SEG(SS);
 	PV_DATA_SEG(DS);
@@ -320,7 +326,11 @@ static int pv_vcpu_setup_vmcs(struct pv_vcpu *v)
 	/* No GDT/IDT/TSS in guest memory: every exception exits before delivery. */
 	err |= pv_vmwrite(GUEST_TR_SELECTOR, 0x18);
 	err |= pv_vmwrite(GUEST_TR_BASE, 0);
-	err |= pv_vmwrite(GUEST_TR_LIMIT, 0x67);
+	/*
+	 * Limit 0: port I/O at CPL3 looks up the I/O bitmap in the TSS, which
+	 * would otherwise be read from the process's own memory at address 0.
+	 */
+	err |= pv_vmwrite(GUEST_TR_LIMIT, 0);
 	err |= pv_vmwrite(GUEST_TR_AR_BYTES, 0x008b);
 	err |= pv_vmwrite(GUEST_GDTR_BASE, 0);
 	err |= pv_vmwrite(GUEST_GDTR_LIMIT, 0);
@@ -813,7 +823,7 @@ static long pv_vcpu_run(struct pv_vcpu *v, struct pv_run __user *urun)
 	struct pv_run run;
 	struct pv_exit_info ex;
 	struct desc_ptr gdt;
-	u64 kgs, kgs_now, debugctl;
+	u64 debugctl;
 	u32 pkru = 0;
 	u16 ds, es, fs, gs;
 	long ret;
@@ -839,7 +849,6 @@ static long pv_vcpu_run(struct pv_vcpu *v, struct pv_run __user *urun)
 		goto unlock;
 	}
 	debugctl = get_debugctlmsr();
-	pv_rdmsr(MSR_KERNEL_GS_BASE, kgs);	/* user GS base; a guest SWAPGS changes it */
 	pv_rdmsr(MSR_FS_BASE, v->host_fs_base);
 	if (cpu_feature_enabled(X86_FEATURE_OSPKE))
 		pkru = read_pkru();
@@ -877,9 +886,6 @@ static long pv_vcpu_run(struct pv_vcpu *v, struct pv_run __user *urun)
 	loadsegment(es, es);
 	if (debugctl)
 		update_debugctlmsr(debugctl);
-	pv_rdmsr(MSR_KERNEL_GS_BASE, kgs_now);
-	if (kgs_now != kgs)
-		pv_wrmsr(MSR_KERNEL_GS_BASE, kgs);
 	if (cpu_feature_enabled(X86_FEATURE_OSPKE) && read_pkru() != pkru)
 		write_pkru(pkru);
 	preempt_enable();

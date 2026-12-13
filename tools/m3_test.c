@@ -190,6 +190,36 @@ static long g_wrmsr(void *arg) { (void)arg; asm volatile("wrmsr" : : "c"(0x10), 
 static long g_int3(void *arg) { (void)arg; asm volatile("int3"); return 0; }
 static long g_ud2(void *arg) { (void)arg; asm volatile("ud2"); return 0; }
 static long g_cr3(void *arg) { (void)arg; asm volatile("mov %0, %%cr3" : : "r"(0UL)); return 0; }
+static long g_cli(void *arg) { (void)arg; asm volatile("cli"); return 0; }
+static long g_swapgs(void *arg) { (void)arg; asm volatile("swapgs"); return 0; }
+static long g_inb(void *arg) { (void)arg; asm volatile("inb $0x80, %%al" : : : "al"); return 0; }
+static long g_int80(void *arg) { (void)arg; asm volatile("int $0x80" : : "a"(20)); return 0; }
+
+static long g_cs(void *arg)
+{
+	unsigned long cs;
+
+	(void)arg;
+	asm volatile("mov %%cs, %0" : "=r"(cs));
+	return cs & 0xffff;
+}
+
+static long g_execve(void *arg)
+{
+	char *argv[] = { "true", NULL };
+
+	(void)arg;
+	return syscall(SYS_execve, "/bin/true", argv, NULL) == -1 ? errno : 0;
+}
+
+static long g_execveat(void *arg)
+{
+	char *argv[] = { "true", NULL };
+
+	(void)arg;
+	return syscall(SYS_execveat, -1, "/bin/true", argv, NULL, 0) == -1 ? errno : 0;
+}
+
 static long g_read_at(void *arg) { return *(volatile long *)arg; }
 
 static long g_mprotect(void *arg)
@@ -279,12 +309,22 @@ static int run_all(void)
 	      (unsigned long long)c.last.addr, page);
 	munmap(page, 4096);
 
-	/* Faults and privileged instructions stop the guest, not the host. */
+	call_check(&c, "ring-3", g_cs, NULL, g_cs(NULL));
+	call_check(&c, "execve-refused", g_execve, NULL, ENOSYS);
+	call_check(&c, "execveat-refused", g_execveat, NULL, ENOSYS);
+
+	/* Faults and privileged instructions (#GP) stop the guest, not the host. */
 	expect_stop(&c, "null-read", g_null_read, NULL, PV_EXIT_MEMFAULT, ~0u);
 	expect_stop(&c, "rodata-write", g_ro_write, NULL, PV_EXIT_MEMFAULT, ~0u);
-	expect_stop(&c, "hlt", g_hlt, NULL, PV_EXIT_UNHANDLED, 12);
-	expect_stop(&c, "wrmsr", g_wrmsr, NULL, PV_EXIT_UNHANDLED, 32);
-	expect_stop(&c, "mov-cr3", g_cr3, NULL, PV_EXIT_UNHANDLED, 28);
+	expect_stop(&c, "hlt", g_hlt, NULL, PV_EXIT_EXCEPTION, 13);
+	expect_stop(&c, "wrmsr", g_wrmsr, NULL, PV_EXIT_EXCEPTION, 13);
+	expect_stop(&c, "mov-cr3", g_cr3, NULL, PV_EXIT_EXCEPTION, 13);
+	expect_stop(&c, "cli", g_cli, NULL, PV_EXIT_EXCEPTION, 13);
+	expect_stop(&c, "swapgs", g_swapgs, NULL, PV_EXIT_EXCEPTION, 13);
+	expect_stop(&c, "port-io", g_inb, NULL, PV_EXIT_EXCEPTION, 13);
+	expect_stop(&c, "int80", g_int80, NULL, PV_EXIT_EXCEPTION, 13);
+	expect_stop(&c, "kernel-read", g_read_at, (void *)0xffff888000000000UL,
+		    PV_EXIT_EXCEPTION, 14);
 	expect_stop(&c, "int3", g_int3, NULL, PV_EXIT_EXCEPTION, 3);
 	expect_stop(&c, "ud2", g_ud2, NULL, PV_EXIT_EXCEPTION, 6);
 	/* 16 TiB: above the low slots, far below heap and mmap area. */
