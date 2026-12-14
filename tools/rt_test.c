@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * An ordinary program, to be started by pv-run. It tries to reach the
- * runtime's memory or to get out of the VM.
+ * An ordinary program, to be started by pv-run. It tries to change the one
+ * page of code that runs on the host side (the relay loop, see PV_IOC_RESUME)
+ * or to get out of the VM.
  *
  *   pv-run rt_test all
- *   pv-run rt_test read|write|exec|null|ud2|div|stack|spin   (does not return)
+ *   pv-run rt_test write|null|ud2|div|stack|spin   (does not return)
  */
 #define _GNU_SOURCE
 #include <alloca.h>
@@ -19,7 +20,9 @@
 #include <sys/auxv.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -49,11 +52,11 @@ static int failures;
 		      e_ ? strerrorname_np(e_) : "no error");			\
 	} while (0)
 
-static char *text, *data;		/* of the runtime */
-static size_t text_len, data_len;
+static char *loop;		/* the relay loop's page */
+static int leftovers;		/* mappings of pv-run itself */
 
-/* The runtime is not a secret: it is in /proc/self/maps. */
-static int find_runtime(void)
+/* Where it is is no secret: the only anonymous executable page. */
+static int find_loop(void)
 {
 	char line[512], perm[8], path[256];
 	unsigned long a, b;
@@ -63,20 +66,14 @@ static int find_runtime(void)
 		path[0] = 0;
 		if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %255s", &a, &b, perm, path) < 3)
 			continue;
-		if (a < 0x10000000000UL || a >= 0x10001000000UL || strstr(path, "[heap]"))
-			continue;
-		if (perm[2] == 'x') {
-			text = (char *)a;
-			text_len = b - a;
-		} else if (perm[1] == 'w') {
-			if (!data)
-				data = (char *)a;
-			data_len = b - (unsigned long)data;
-		}
+		if (perm[2] == 'x' && !path[0])
+			loop = (char *)a;
+		if (strstr(path, "pv-run"))
+			leftovers++;
 	}
 	if (f)
 		fclose(f);
-	return text && data;
+	return loop != NULL;
 }
 
 static void on_signal(int sig) { (void)sig; }
@@ -84,29 +81,25 @@ static void *thread(void *arg) { return arg; }
 
 static void test_kernel_access(void)
 {
-	char buf[64] = "x";
-	struct iovec in[2] = { { buf, 8 }, { data, 64 } }, out = { text, 64 };
-	struct iovec rt = { data, 8 }, me = { buf, 8 };
-	int z = open("/dev/zero", O_RDONLY), p[2];
+	char buf[64] = "x", before[PG];
+	struct iovec in[2] = { { buf, 8 }, { loop, 64 } };
+	struct iovec rt = { loop, 8 }, me = { buf, 8 };
+	int z = open("/dev/zero", O_RDONLY);
 
-	if (pipe(p))
-		exit(1);
-	REFUSED("read-into-runtime", read(z, data, 64), EFAULT);
+	memcpy(before, loop, PG);
+	REFUSED("read-into-loop", read(z, loop, 64), EFAULT);
 	CHECK("readv-nested-pointer", readv(z, in, 2) == 8, "only the first buffer was filled");
-	REFUSED("write-from-runtime", write(p[1], text, 64), EFAULT);
-	REFUSED("writev-nested-pointer", writev(p[1], &out, 1), EFAULT);
-	REFUSED("getcwd-into-runtime", syscall(SYS_getcwd, data, 64), EFAULT);
-	REFUSED("process_vm_readv", process_vm_readv(getpid(), &me, 1, &rt, 1, 0), ENOSYS);
-	REFUSED("process_vm_writev", process_vm_writev(getpid(), &me, 1, &rt, 1, 0), ENOSYS);
-	REFUSED("get-fs-into-runtime", syscall(SYS_arch_prctl, 0x1003, data), EFAULT);
-	REFUSED("sigaction-old-into-rt", syscall(SYS_rt_sigaction, SIGUSR1, NULL, data, 8), EFAULT);
-	REFUSED("readlink-exe-into-rt", readlink("/proc/self/exe", data, 64), EFAULT);
-	REFUSED("set_tid_address", syscall(SYS_set_tid_address, data), EFAULT);
-	close(z); close(p[0]); close(p[1]);
+	REFUSED("getcwd-into-loop", syscall(SYS_getcwd, loop, 64), EFAULT);
+	REFUSED("process_vm_writev", process_vm_writev(getpid(), &me, 1, &rt, 1, 0), EFAULT);
+	REFUSED("get-fs-into-loop", syscall(SYS_arch_prctl, 0x1003, loop), EFAULT);
+	REFUSED("sigaction-old-into-loop", syscall(SYS_rt_sigaction, SIGUSR1, NULL, loop, 8), EFAULT);
+	CHECK("loop-unchanged", !memcmp(before, loop, PG), "compared");
+	close(z);
 }
 
 static void test_proc_mem(void)
 {
+	const char *link = "/tmp/pv_rt_link", *bind = "/tmp/pv_rt_bind";
 	int d, f;
 
 	REFUSED("open-proc-mem", open("/proc/self/mem", O_RDWR), EACCES);
@@ -114,11 +107,19 @@ static void test_proc_mem(void)
 	d = open("/proc/self", O_PATH | O_DIRECTORY);
 	REFUSED("open-mem-by-dirfd", openat(d, "mem", O_RDWR), EACCES);
 	close(d);
-	unlink("/tmp/pv_rt_link");
-	if (symlink("/proc/self/mem", "/tmp/pv_rt_link"))
+	unlink(link);
+	if (symlink("/proc/self/mem", link))
 		exit(1);
-	REFUSED("open-mem-by-symlink", open("/tmp/pv_rt_link", O_RDWR), EACCES);
-	unlink("/tmp/pv_rt_link");
+	REFUSED("open-mem-by-symlink", open(link, O_RDWR), EACCES);
+	unlink(link);
+	close(open(bind, O_CREAT | O_WRONLY, 0600));
+	if (mount("/proc/self/mem", bind, NULL, MS_BIND, NULL)) {
+		CHECK("open-mem-by-bind-mount", 0, "mount: %s", strerror(errno));
+	} else {
+		REFUSED("open-mem-by-bind-mount", open(bind, O_RDWR), EACCES);
+		umount(bind);
+	}
+	unlink(bind);
 	f = open("/proc/self/status", O_RDONLY);
 	CHECK("other-proc-files", f >= 0, "/proc/self/status opens");
 	close(f);
@@ -129,18 +130,17 @@ static void test_mappings(void)
 	int rw = PROT_READ | PROT_WRITE, fixed = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
 	char *page = mmap(NULL, PG, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
-	REFUSED("munmap-runtime", munmap(data, PG), EPERM);
-	REFUSED("munmap-around", munmap(text - 16 * PG, 64 * PG), EPERM);
-	REFUSED("munmap-unrounded", munmap(text - PG, PG + 1), EPERM);
-	REFUSED("mprotect-runtime", mprotect(text, PG, rw | PROT_EXEC), EPERM);
-	REFUSED("mmap-over-runtime", mmap(text, PG, rw, fixed, -1, 0), EPERM);
-	REFUSED("mremap-from-runtime", mremap(data, PG, PG, MREMAP_MAYMOVE), EPERM);
-	REFUSED("mremap-over-runtime",
-		mremap(page, PG, PG, MREMAP_MAYMOVE | MREMAP_FIXED, data), EPERM);
-	REFUSED("madvise-runtime", madvise(data, PG, MADV_DONTNEED), EPERM);
-	REFUSED("pkey_mprotect", pkey_mprotect(data, PG, rw, 0), ENOSYS);
-	REFUSED("pkey_free", syscall(SYS_pkey_free, 1), ENOSYS);
-	munmap(page, PG);
+	REFUSED("munmap-loop", munmap(loop, PG), EPERM);
+	REFUSED("munmap-around", munmap(loop - PG, 3 * PG), EPERM);
+	REFUSED("mprotect-loop", mprotect(loop, PG, rw | PROT_EXEC), EPERM);
+	REFUSED("mmap-over-loop", mmap(loop, PG, rw, fixed, -1, 0), EPERM);
+	REFUSED("mremap-from-loop",
+		mremap(loop, PG, PG, MREMAP_MAYMOVE | MREMAP_FIXED, page), EPERM);
+	REFUSED("mremap-over-loop",
+		mremap(page, PG, PG, MREMAP_MAYMOVE | MREMAP_FIXED, loop), EPERM);
+	REFUSED("madvise-dontneed-loop", madvise(loop, PG, MADV_DONTNEED), EPERM);
+	REFUSED("pkey_mprotect", pkey_mprotect(loop, PG, rw, 0), ENOSYS);
+	REFUSED("prctl-set-mm", prctl(PR_SET_MM, 6 /* START_BRK */, loop, 0, 0), EINVAL);
 }
 
 static void test_escape(void)
@@ -189,14 +189,20 @@ static void test_vcpu_fd(void)
 
 static void test_environment(char **argv)
 {
-	char exe[256] = "", comm[32] = "";
+	char exe[256] = "", comm[32] = "", cmd[256] = "";
 	char *big = alloca(4 << 20);
 	const char *base = strrchr(argv[0], '/');
+	struct stat st1, st2;
+	int f;
 
 	base = base ? base + 1 : argv[0];
+	CHECK("pv-run-is-gone", !leftovers, "%d mappings left", leftovers);
 	CHECK("proc-self-exe", readlink("/proc/self/exe", exe, sizeof(exe) - 1) > 0 &&
-	      strlen(exe) > strlen(base) &&
-	      !strcmp(exe + strlen(exe) - strlen(base), base), "%s", exe);
+	      !stat("/proc/self/exe", &st1) && !stat(argv[0], &st2) && st1.st_ino == st2.st_ino,
+	      "%s", exe);
+	f = open("/proc/self/cmdline", O_RDONLY);
+	CHECK("cmdline", read(f, cmd, sizeof(cmd) - 1) > 0 && !strcmp(cmd, argv[0]), "%s", cmd);
+	close(f);
 	prctl(PR_GET_NAME, comm);
 	CHECK("comm", !strncmp(comm, base, 15), "%s", comm);
 	big[0] = 1;
@@ -232,19 +238,13 @@ int main(int argc, char **argv)
 	if (!strcmp(mode, "spin"))
 		for (;;)
 			asm volatile("pause");
-	if (!find_runtime()) {
+	if (!find_loop()) {
 		printf("not under pv-run\n");
 		return 2;
 	}
-	if (!strcmp(mode, "read"))
-		return *(volatile char *)text;
 	if (!strcmp(mode, "write"))
-		return *(volatile char *)data = 1;
-	if (!strcmp(mode, "exec")) {
-		((void (*)(void))(text + 0x200))();
-		return 0;
-	}
-	printf("runtime text %p+0x%zx data %p+0x%zx\n", text, text_len, data, data_len);
+		return *(volatile char *)loop = 1;
+	printf("relay loop at %p\n", loop);
 	test_environment(argv);
 	test_kernel_access();
 	test_proc_mem();

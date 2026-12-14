@@ -13,19 +13,13 @@
 #define STACK_GUARD	(1UL << 20)
 #define MAX_AUXV	64
 
-#define SIGILL_		4
-#define SIGTRAP_	5
-#define SIGBUS_		7
-#define SIGFPE_		8
-#define SIGSEGV_	11
+#ifndef __NR_mseal
+#define __NR_mseal	462
+#endif
 
-/* The runtime's own stack; the kernel's initial one is left to the program. */
+/* pv-run's own stack; the kernel's initial one is left to the program. */
 __attribute__((aligned(4096))) char rt_stack[16 * 4096];
 __asm__(".globl rt_stack_top\n.set rt_stack_top, rt_stack + 65536\n");
-
-int rt_vcpu_fd = -1;
-u32 rt_pkru_open, rt_pkru_closed;
-char rt_exe_path[4096];
 
 /* ---- helpers ------------------------------------------------------------------ */
 
@@ -78,14 +72,6 @@ void rt_die(const char *what, const char *arg, long err)
 	__builtin_trap();
 }
 
-static u32 rdpkru(void)
-{
-	u32 a, d;
-
-	__asm__ volatile("rdpkru" : "=a"(a), "=d"(d) : "c"(0));
-	return a;
-}
-
 /* ---- setup -------------------------------------------------------------------- */
 
 static int open_program(const char *name, char **envp)
@@ -129,11 +115,12 @@ static int open_program(const char *name, char **envp)
 	rt_die("cannot find", name, err);
 }
 
-/* The program's path as the kernel sees it, and the process name. */
-static void set_identity(int fd)
+/* Process name and command line without pv-run. /proc/self/exe: rt_loop. */
+static void set_identity(int fd, const char *arg0)
 {
 	char link[] = "/proc/self/fd/\0\0\0\0\0\0\0\0\0\0\0";
-	const char *base = rt_exe_path;
+	static char path[4096];
+	const char *base = path;
 	char num[12];
 	int n = 0, i = 14;
 	long len, v = fd;
@@ -143,13 +130,13 @@ static void set_identity(int fd)
 	while (v /= 10);
 	while (n)
 		link[i++] = num[--n];
-	len = SYS(readlink, link, rt_exe_path, sizeof(rt_exe_path) - 1);
-	if (len < 0)
-		rt_die("cannot read", link, len);
+	len = SYS(readlink, link, path, sizeof(path) - 1);
 	for (i = 0; i < len; i++)
-		if (rt_exe_path[i] == '/')
-			base = rt_exe_path + i + 1;
-	SYS(prctl, PR_SET_NAME, base);
+		if (path[i] == '/')
+			base = path + i + 1;
+	if (len > 0)
+		SYS(prctl, PR_SET_NAME, base);
+	SYS(prctl, PR_SET_MM, PR_SET_MM_ARG_START, arg0);
 }
 
 /*
@@ -223,25 +210,9 @@ static u64 build_stack(int argc, char **argv, char **envp, const u64 *auxv,
 	return (u64)sp;
 }
 
-/* Give the runtime its protection key. From here on rt_pkru_closed denies it. */
-static void protect_runtime(void)
+static int create_vcpu(const struct pv_start *start)
 {
-	long key = SYS(pkey_alloc, 0, 0), r;
-
-	if (key < 0)
-		rt_die("no protection key for the runtime", NULL, key);
-	r = SYS(pkey_mprotect, rt_start, rt_data - rt_start, PROT_READ | PROT_EXEC, key);
-	if (!r)
-		r = SYS(pkey_mprotect, rt_data, rt_end - rt_data, PROT_READ | PROT_WRITE, key);
-	if (r)
-		rt_die("cannot protect the runtime", NULL, r);
-	rt_pkru_open = rdpkru();
-	rt_pkru_closed = rt_pkru_open | 3u << (2 * key);
-}
-
-static void create_vm(void)
-{
-	struct pv_range hide = { (u64)rt_start, rt_end - rt_start };
+	struct pv_start st = *start;
 	long dev, vm, vcpu, r;
 
 	dev = SYS(openat, AT_FDCWD, "/dev/procvisor", O_RDWR | O_CLOEXEC);
@@ -250,9 +221,6 @@ static void create_vm(void)
 	vm = SYS(ioctl, dev, PV_IOC_CREATE_VM);
 	if (vm < 0)
 		rt_die("cannot create a VM (pvctl on?)", NULL, vm);
-	r = SYS(ioctl, vm, PV_IOC_HIDE, &hide);
-	if (r)
-		rt_die("cannot hide the runtime", NULL, r);
 	vcpu = SYS(ioctl, vm, PV_IOC_CREATE_VCPU);
 	if (vcpu < 0)
 		rt_die("cannot create a vCPU", NULL, vcpu);
@@ -261,57 +229,44 @@ static void create_vm(void)
 		SYS(close, vcpu);
 		vcpu = r;
 	}
-	rt_vcpu_fd = vcpu;
 	SYS(close, vm);
 	SYS(close, dev);
+	st.fd = vcpu;
+	r = SYS(ioctl, vcpu, PV_IOC_START, &st);
+	if (r)
+		rt_die("cannot start the vCPU", NULL, r);
+	return vcpu;
 }
 
-/* ---- run ------------------------------------------------------------------------ */
-
-/* End like the program would have natively: killed by the fault's signal. */
-__attribute__((noreturn)) static void guest_crashed(const struct pv_run *run)
+/* Copy the relay loop to a page that nobody can write, remap or unmap. */
+static u64 place_loop(void)
 {
-	u64 act[4] = { 0 }, mask = 0;
-	int sig = SIGSEGV_;
-	long pid;
+	long page = SYS(mmap, 0, PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	long r;
 
-	if (run->exit == PV_EXIT_EXCEPTION) {
-		switch (run->vector) {
-		case 0: case 16: case 19: sig = SIGFPE_; break;
-		case 1: case 3: sig = SIGTRAP_; break;
-		case 6: sig = SIGILL_; break;
-		case 17: sig = SIGBUS_; break;
-		}
-	}
-	rt_print("pv-run: guest stopped: exit ");
-	print_num(run->exit, 10);
-	rt_print(" vector ");
-	print_num(run->vector, 10);
-	rt_print(" reason ");
-	print_num(run->exit_reason, 10);
-	rt_print(" addr 0x");
-	print_num(run->addr, 16);
-	rt_print(" rip 0x");
-	print_num(run->regs.rip, 16);
-	rt_print("\n");
-	SYS(rt_sigaction, sig, act, 0, 8);
-	SYS(rt_sigprocmask, 2 /* SIG_SETMASK */, &mask, 0, 8);
-	pid = SYS(getpid);
-	SYS(kill, pid, sig);
-	SYS(exit_group, 128 + sig);
-	__builtin_trap();
+	if (IS_ERR(page))
+		rt_die("cannot allocate memory", NULL, page);
+	memcpy((void *)page, rt_loop, rt_loop_end - rt_loop);
+	r = SYS(mprotect, page, PG, PROT_READ | PROT_EXEC);
+	if (!r)
+		r = SYS(mseal, page, PG, 0);
+	if (r)
+		rt_die("cannot seal the relay loop", NULL, r);
+	return page;
 }
 
 __attribute__((noreturn)) void rt_main(u64 *sp)
 {
-	static struct pv_run run;
+	static struct pv_start start;
+	struct rt_leave leave;
 	struct rt_image img;
 	int argc = sp[0];
 	char **argv = (char **)(sp + 1), **envp = argv + argc + 1;
 	u64 *auxv = (u64 *)envp;
-	long r;
 	int fd;
 
+	_Static_assert(PV_IOC_RESUME == 0xb733 && PR_SET_MM == 35 && PR_SET_MM_EXE_FILE == 13,
+		       "constants in start.S");
 	if (argc < 2) {
 		rt_print("usage: pv-run PROGRAM [ARG...]\n");
 		SYS(exit_group, 2);
@@ -319,29 +274,16 @@ __attribute__((noreturn)) void rt_main(u64 *sp)
 	while (*auxv++)
 		;
 	fd = open_program(argv[1], envp);
-	set_identity(fd);
+	set_identity(fd, argv[1]);
 	rt_load(argv[1], fd, &img);
-	SYS(close, fd);
-	run.regs.rsp = build_stack(argc - 1, argv + 1, envp, auxv, &img);
-	run.regs.rip = img.start;
-	run.regs.rflags = 0x202;
+	start.regs.rsp = build_stack(argc - 1, argv + 1, envp, auxv, &img);
+	start.regs.rip = img.start;
+	start.regs.rflags = 0x202;
 
-	protect_runtime();
-	create_vm();
-	for (;;) {
-		r = SYS(ioctl, rt_vcpu_fd, PV_IOC_RUN, &run);
-		if (r == -EINTR)
-			continue;
-		if (r)
-			rt_die("cannot run the guest", NULL, r);
-		switch (run.exit) {
-		case PV_EXIT_SYSCALL:
-			rt_relay(&run.regs);
-			break;
-		case PV_EXIT_INTR:
-			break;
-		default:
-			guest_crashed(&run);
-		}
-	}
+	leave.vcpu_fd = create_vcpu(&start);
+	leave.loop = place_loop();
+	leave.start = (u64)rt_start;
+	leave.len = rt_end - rt_start;
+	leave.exe_fd = fd;
+	rt_leave(&leave);
 }

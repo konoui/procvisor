@@ -3,7 +3,7 @@ CFLAGS ?= -O2 -g -Wall -Wextra
 RT_CFLAGS := -std=gnu11 -ffreestanding -fno-pic -fno-pie -mcmodel=large -fno-stack-protector \
 	-fcf-protection=none -fno-asynchronous-unwind-tables -fno-strict-aliasing \
 	-mgeneral-regs-only -mno-red-zone
-OBJS := start.o main.o load.o relay.o
+OBJS := start.o main.o load.o
 HDRS := rt.h ../kmod/pv_ioctl.h
 
 pv-run: $(OBJS) pv-run.lds

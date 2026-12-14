@@ -74,8 +74,7 @@ guest に使わせないので、対象アプリを guest ring 3 で動かす。
 - SYSCALL (#UD) と VMCALL は ring 3 からも exit するので、出入りの仕組みは変わらない。
 - TR limit は 0。ring 3 の I/O 命令は TSS の I/O ビットマップを参照するため、limit を残すと
   プロセス自身のメモリ (アドレス 0 付近) を TSS として読む。
-- ランタイム (libpv) は host ring 3 のまま。同じメモリ空間にあるので ring 3 化だけでは守れない。
-  独立したバイナリ (`pv-run`) にして、その領域を EPT に載せないことで守る。
+- 同じメモリ空間の host ring 3 に残るコードは ring 3 化だけでは守れない。守り方は「pv-run と syscall の中継」を参照。
 - 別案 (B): 監視側を guest ring 0 に置き、ページテーブルの U ビットで守る (Dune の sandbox と同じ)。
   IDT / TSS / syscall 入口が必要になるので、XoM では採らない。対象アプリ側は変えずに後から移れる。
 
@@ -88,35 +87,41 @@ guest に使わせないので、対象アプリを guest ring 3 で動かす。
   1 回余分にフォールトするだけ。ページが変わる、または権限が減る差し替えは、全 CPU に IPI で INVEPT する。
 - 今はホスト側で作ったスレッドがそれぞれ vCPU を持つ形だけ。guest からの clone は M6 まで -ENOSYS。
 
-### pv-run (runtime/)
+### pv-run と syscall の中継 (runtime/, kmod/pv_relay.c)
 
-対象プログラムを最初の命令から guest で動かすローダー兼ランタイム。libc なしの静的バイナリで、
-固定アドレス (1 TiB) に 1 つの連続した範囲として置く。`tools/libpv.c` は関数単位のテスト用として残す。
+`pv-run` は対象プログラムを読み込むだけのローダー。guest の初期レジスタをモジュールに渡したら、
+自分自身を munmap して消える。ホスト側に残るのは 1 ページの中継ループだけ (`runtime/start.S` の `rt_loop`)。
 
-ランタイムのメモリは 2 つの経路から守る。どちらか一方では足りない (外すと攻撃テストが失敗することを確認済み)。
+```
+ループ: ioctl(PV_IOC_RESUME, 前回の結果)   guest を syscall まで実行。モジュールが番号と引数をレジスタに置いて戻る
+        syscall                            guest の syscall をそのまま実行
+```
 
-| 経路 | 守り方 |
-|---|---|
-| guest が直接触る | `PV_IOC_HIDE`: 範囲を EPT に載せない。解除はできない |
-| カーネルに触らせる (`read(0, ランタイム, n)`、iovec の中のポインタなど) | ランタイム専用の保護キー。代行する syscall の間だけ PKRU で禁止するので、ポインタがどこにあっても EFAULT |
+- guest のレジスタと syscall の方針はモジュールが持つ。ループの状態はレジスタだけで、スタックも変数も使わない。
+- ループのページは読み取りと実行のみで、`mseal` 済み。カーネル経由でも書き換えられず、
+  munmap / mprotect / mremap / 上書き mmap もカーネルが EPERM で拒否する。
+- したがって syscall のポインタ引数は検査しない。構造体の中のポインタでも、検査後の書き換えでも結果は同じ。
 
-保護キーが効かない、または VM の外で動く経路は `runtime/relay.c` で拒否する。
+経緯: 最初はランタイムをホスト側に置き、保護キー (PKU) で守った。PKU に依存したくないので作り直した。
+Dune の sandbox は syscall ごとに引数を検査するが、`ioctl` や一覧にない syscall に漏れがあるため採らない。
 
-- マッピング変更 (`munmap` / `mprotect` / `mmap(MAP_FIXED)` / `mremap` / `madvise`) がランタイムに重なる: EPERM
-- `/proc/<pid>/mem`: 開いた後の fd の実体を見て EACCES。パス文字列では判定しない (リンクや dirfd で迂回できる)
-- `process_vm_*`、`ptrace`、`userfaultfd`、`io_uring`、`pkey_*`: ENOSYS
-- procvisor の ioctl: ENOTTY (自前の VM を作られると、隠した範囲が見える)。vCPU fd は guest には EBADF
-- fork / clone / execve、シグナルハンドラの登録: ENOSYS (`SIG_IGN` / `SIG_DFL` は可)
+`pv_relay.c` で拒否、または自前で処理するもの:
 
-ランタイムが guest のポインタを自分で読み書きするときは `process_vm_readv/writev` を使う
-(不正なアドレスでも落ちない。キーを無視するので範囲を先に検査する)。
+| 対象 | 扱い | 理由 |
+|---|---|---|
+| fork / clone / execve、シグナルハンドラの登録 | ENOSYS (`SIG_IGN` / `SIG_DFL` は可) | 対象のコードが VM の外で動く |
+| `/proc/<pid>/mem` を開く | EACCES (開いた実体で判定。リンク、dirfd、bind mount でも検出) | ページの権限を無視して書ける |
+| `ptrace`、`io_uring` | ENOSYS | 同上、または open を検査できない |
+| procvisor の ioctl、vCPU fd の操作 | ENOTTY / EBADF | 自前の VM を作られる、vCPU を失う |
+| `arch_prctl(FS/GS)` | モジュールが guest の値だけ変える | ホスト側スレッドに効いてしまう |
+| `rseq`、`userfaultfd`、`pkey_*`、`modify_ldt`、shadow stack | ENOSYS | guest では正しく動かない |
 
 制約:
-- PKU のない CPU では起動しない。root 権限が必要 (`/dev/procvisor`)。
+- `mseal` が必要 (Linux 6.10 以降)。root 権限が必要 (`/dev/procvisor`、`/proc/self/exe` の設定)。
 - スタックは自動で伸びないので、最初から `RLIMIT_STACK` (上限 64 MiB) の大きさで確保する。
-- スクリプト (`#!`) は未対応。`/proc/self/exe` は `readlink` だけ対象プログラムを返し、`open` は pv-run を返す。
-- root が `/proc/self/mem` を別名で bind mount して開く経路は検出しない (守る範囲の外)。
-- guest が落ちたときは、ネイティブと同じシグナルでプロセスを終える。
+- スクリプト (`#!`) は未対応。
+- guest が落ちたときは、ネイティブと同じシグナルでプロセスを終え、理由を dmesg に出す。
+- スレッド対応 (M6) では、sigaction の検査と open 後の検査が別スレッドと競合するので見直す。
 
 ## マイルストーン
 
@@ -129,8 +134,8 @@ guest に使わせないので、対象アプリを guest ring 3 で動かす。
 | M4 | EPT の遅延作成と mmu_notifier | malloc / mmap / munmap を繰り返すテストが通る (済) |
 | M4.1 | 対象を guest ring 3 へ、execve / execveat の拒否 | 特権命令が #GP で止まる (済) |
 | M4.2 | `pv_vm` (mm ごと) と `pv_vcpu` (スレッドごと) の分離 | M3 / M4 のテストと、複数 vCPU のテスト (`tests/smp.sh`) が通る (済) |
-| M4.3 | `pv-run`: 独立したランタイムが対象プログラムを起動し、自分の領域を EPT から隠す | guest からランタイムに触れると MEMFAULT (済、`tests/run.sh`) |
-| M5 | XoM。コードを読める syscall (`write(fd, code)`、`/proc/self/mem` など) の対策を含む | コード読み出しで違反を検出、通常実行は継続 |
+| M4.3 | `pv-run`: 対象プログラムを最初の命令から guest で動かし、ホスト側に書き換え可能なものを残さない | 既存プログラムがネイティブと同じ結果、攻撃テストが通る (済、`tests/run.sh`) |
+| M5 | XoM。コードを読める syscall (`write(fd, code)` など) は、ホスト側のマッピングを `PROT_NONE` にして防ぐ案 (要確認) | コード読み出しで違反を検出、通常実行は継続 |
 | M6 | fork / exec の継承、スレッド、シグナル | 子プロセスと exec 後も VM 内で動く |
 | M7 | 評価 | JIT-ROP 風 PoC を止める。nested 上なので性能は参考値 |
 

@@ -1,7 +1,7 @@
 /*
  * pv-run lives at a fixed address, far from where programs are linked or
- * mapped, as one contiguous range [rt_start, rt_end) that can be hidden from
- * the guest. The kernel puts the heap (brk) right after it.
+ * mapped, as one contiguous range [rt_start, rt_end) that it unmaps before the
+ * program starts. The kernel puts the heap (brk) right after it.
  */
 ENTRY(_start)
 PHDRS
@@ -18,7 +18,6 @@ SECTIONS
 	.text : { *(.text .text.*) } :text
 	.rodata : { *(.rodata .rodata.* .lrodata .lrodata.*) } :text
 	. = ALIGN(4096);
-	rt_data = .;
 	.data : { *(.data .data.* .ldata .ldata.*) } :data
 	.bss : { *(.bss .bss.* .lbss .lbss.* COMMON) } :data
 	. = ALIGN(4096);

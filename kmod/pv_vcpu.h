@@ -1,0 +1,68 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/* A vCPU, one per thread. Private to pv_vcpu.c and pv_relay.c. */
+#ifndef PV_VCPU_H
+#define PV_VCPU_H
+
+#include <linux/mutex.h>
+#include <asm/fpu/types.h>
+
+#include "pv.h"
+#include "pv_regs.h"
+#include "pv_vm.h"
+
+#define PV_HAS_RIP	BIT(0)
+#define PV_HAS_RSP	BIT(1)
+#define PV_HAS_RFLAGS	BIT(2)
+#define PV_HAS_FS	BIT(3)
+#define PV_HAS_GS	BIT(4)
+#define PV_HAS_HOST_FS	BIT(5)
+#define PV_DIRTY_ALL	(PV_HAS_RIP | PV_HAS_RSP | PV_HAS_RFLAGS | PV_HAS_FS | PV_HAS_GS | PV_HAS_HOST_FS)
+
+enum pv_pending {
+	PV_PENDING_NONE,	/* no system call under way */
+	PV_PENDING_RESULT,	/* just hand it to the guest */
+	PV_PENDING_OPEN,	/* check the new file */
+	PV_PENDING_CLOSE_RANGE,	/* then close the part above our fd */
+};
+
+struct pv_vcpu {
+	struct pv_vm *vm;		/* holds a reference */
+	struct mutex lock;		/* one RUN at a time */
+	struct pv_loaded_vmcs lv;
+	struct page *vmcs, *msr_bitmap;
+	struct fpu_guest gfpu;
+	bool gfpu_ok;
+	bool ept_flush;			/* INVEPT before the next entry */
+	int vpid;
+	bool vmcs_ready;		/* controls and constant guest state written */
+	int host_cpu;			/* CPU whose per-CPU host state is in the VMCS */
+	unsigned long host_cr3, host_cr4;
+	u64 host_fs_base;
+
+	/* Guest registers; rip..gs_base are cached VMCS fields (dirty = newer here). */
+	struct pv_regs gpr;
+	u64 rip, rsp, rflags, fs_base, gs_base;
+	unsigned int dirty;
+
+	struct pv_vcpu_stats stats;
+
+	/* After PV_IOC_START, see pv_relay.c. */
+	bool managed;
+	int fd;				/* this vCPU's fd in the process */
+	enum pv_pending pending;	/* what to do with the result of the system call */
+	unsigned int close_hi, close_flags;
+};
+
+/*
+ * pv_relay.c. The guest made the system call in v->gpr. True: user space has
+ * to make it (or another one) with the registers in *call; v->pending is set.
+ * False: done, the result is in v->gpr.rax.
+ */
+struct pv_call {
+	u64 nr, arg[6];
+};
+bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call);
+/* Its result. Same return value: true if one more call is needed. */
+bool pv_relay_end(struct pv_vcpu *v, long result, struct pv_call *call);
+
+#endif /* PV_VCPU_H */

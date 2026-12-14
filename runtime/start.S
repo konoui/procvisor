@@ -1,4 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0 */
+#include <asm/unistd.h>
+
+/* The C headers cannot be used here; main.c checks these. */
+#define RT_IOC_RESUME		0xb733		/* PV_IOC_RESUME */
+#define RT_SET_MM		35		/* PR_SET_MM */
+#define RT_SET_MM_EXE_FILE	13		/* PR_SET_MM_EXE_FILE */
+
 	.text
 	.globl _start
 _start:
@@ -23,50 +30,51 @@ rt_syscall:
 	ret
 
 /*
- * long rt_guest_syscall(const struct pv_vcpu_regs *r, u32 closed, u32 open)
- *
- * Make the guest's system call with PKRU = closed: the runtime's own memory is
- * then out of reach for the kernel's user accesses on our behalf, wherever the
- * guest hid the pointer. That includes our stack, so nothing between the two
- * WRPKRUs may touch memory. Offsets: struct pv_vcpu_regs.
+ * rt_leave(const struct rt_leave *l): jump to the copied loop, for good.
  */
-	.globl rt_guest_syscall
-rt_guest_syscall:
-	push	%rbx
-	push	%rbp
-	push	%r12
-	push	%r13
-	push	%r14
-	push	%r15
-	mov	%edx, %r15d
-	mov	0(%rdi), %rbx		/* rax: nr */
-	mov	24(%rdi), %r12		/* rdx */
-	mov	32(%rdi), %r14		/* rsi */
-	mov	40(%rdi), %r13		/* rdi */
-	mov	64(%rdi), %r8
-	mov	72(%rdi), %r9
-	mov	80(%rdi), %r10
-	mov	%esi, %eax
-	xor	%ecx, %ecx
-	xor	%edx, %edx
-	wrpkru
-	mov	%rbx, %rax
-	mov	%r12, %rdx
-	mov	%r13, %rdi
-	mov	%r14, %rsi
+	.globl rt_leave
+rt_leave:
+	mov	0(%rdi), %rax		/* the loop's page */
+	mov	8(%rdi), %rbx		/* vCPU fd */
+	mov	16(%rdi), %r12		/* pv-run itself: start, length */
+	mov	24(%rdi), %r13
+	mov	32(%rdi), %r14		/* the program's file */
+	xor	%esp, %esp		/* no stack from here on */
+	jmp	*%rax
+
+/*
+ * The relay loop, copied to a page of its own (see PV_IOC_RESUME). The state
+ * is in registers the kernel preserves: rbx.
+ */
+	.globl rt_loop, rt_loop_end
+rt_loop:
+	mov	$__NR_munmap, %eax	/* remove pv-run */
+	mov	%r12, %rdi
+	mov	%r13, %rsi
 	syscall
-	mov	%rax, %rbx
-	mov	%r15d, %eax
-	xor	%ecx, %ecx
+	test	%rax, %rax
+	jnz	9f
+	mov	$__NR_prctl, %eax	/* so that /proc/self/exe can be the program */
+	mov	$RT_SET_MM, %edi
+	mov	$RT_SET_MM_EXE_FILE, %esi
+	mov	%r14, %rdx
+	xor	%r10d, %r10d
+	xor	%r8d, %r8d
+	syscall
+	mov	$__NR_close, %eax
+	mov	%r14, %rdi
+	syscall
 	xor	%edx, %edx
-	wrpkru
-	mov	%rbx, %rax
-	pop	%r15
-	pop	%r14
-	pop	%r13
-	pop	%r12
-	pop	%rbp
-	pop	%rbx
-	ret
+1:	mov	$__NR_ioctl, %eax
+	mov	%ebx, %edi
+	mov	$RT_IOC_RESUME, %esi
+	syscall				/* run the guest up to a system call */
+	test	%rax, %rax
+	js	9f
+	syscall				/* make it */
+	mov	%rax, %rdx
+	jmp	1b
+9:	ud2
+rt_loop_end:
 
 	.section .note.GNU-stack, "", @progbits

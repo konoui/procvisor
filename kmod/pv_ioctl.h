@@ -78,15 +78,32 @@ struct pv_run {
 	__u64 reserved[4];
 };
 
+/*
+ * PV_IOC_RUN leaves system calls to its caller. The alternative, for running
+ * whole programs, keeps the guest's registers and the system call policy in
+ * the module (pv_relay.c). PV_IOC_START sets the registers; from then on only
+ * PV_IOC_RESUME works, called by this loop and nothing else:
+ *
+ *	resume:	mov $PV_IOC_RESUME, %esi; mov vcpu_fd, %edi; mov $SYS_ioctl, %eax
+ *		syscall			# runs the guest
+ *		test %rax, %rax; js fail
+ *		syscall			# the guest's system call, set up by the module
+ *		mov %rax, %rdx		# its result
+ *		jmp resume
+ *
+ * PV_IOC_RESUME returns with the guest's system call number in rax and its
+ * arguments in rdi, rsi, rdx, r10, r8, r9. The loop uses no memory, so there
+ * is nothing a system call made for the guest could overwrite.
+ */
+struct pv_start {
+	struct pv_vcpu_regs regs;
+	__s32 fd;		/* the vCPU fd's number, which the guest may not touch */
+	__u32 reserved;
+};
+
 struct pv_vcpu_stats {
 	__u64 runs, exits, syscalls, hypercalls, intr_exits, nmi_exits, cpuid_exits;
 	__u64 migrations;
-};
-
-/* PV_IOC_HIDE: page-aligned range of the process's addresses. */
-struct pv_range {
-	__u64 start;
-	__u64 len;
 };
 
 struct pv_vm_stats {
@@ -110,14 +127,10 @@ struct pv_vm_stats {
 #define PV_IOC_CREATE_VCPU	_IO(PV_IOC_MAGIC, 0x21)		/* returns a vCPU fd */
 #define PV_IOC_FLUSH		_IO(PV_IOC_MAGIC, 0x22)		/* drop all guest mappings (debug) */
 #define PV_IOC_VM_STATS		_IOR(PV_IOC_MAGIC, 0x23, struct pv_vm_stats)
-/*
- * Never map the range in the guest, whatever the process maps there: access
- * ends in PV_EXIT_MEMFAULT. Cannot be undone; at most PV_MAX_HIDDEN ranges.
- */
-#define PV_IOC_HIDE		_IOW(PV_IOC_MAGIC, 0x24, struct pv_range)
-#define PV_MAX_HIDDEN		8
 /* on a vCPU fd */
 #define PV_IOC_RUN		_IOWR(PV_IOC_MAGIC, 0x30, struct pv_run)
 #define PV_IOC_VCPU_STATS	_IOR(PV_IOC_MAGIC, 0x31, struct pv_vcpu_stats)
+#define PV_IOC_START		_IOW(PV_IOC_MAGIC, 0x32, struct pv_start)
+#define PV_IOC_RESUME		_IO(PV_IOC_MAGIC, 0x33)		/* arg: result of the last call */
 
 #endif /* PV_IOCTL_H */

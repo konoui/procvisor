@@ -6,8 +6,9 @@
  * the pv_vm shared by the process's vCPUs, see pv_vm.c.
  *
  * System calls: the guest runs with EFER.SCE=0, so SYSCALL raises #UD, which
- * exits; PV_IOC_RUN returns to user space, which performs the call and runs
- * the guest again.
+ * exits. PV_IOC_RUN returns to user space, which performs the call and runs
+ * the guest again. For whole programs (PV_IOC_START, PV_IOC_RESUME) the module
+ * decides about the call and user space only executes it, see pv_relay.c.
  *
  * Privilege: the guest runs at CPL3 and nothing runs at guest CPL0 (there is
  * no GDT, IDT or TSS in its memory). Privileged instructions raise #GP as
@@ -30,6 +31,7 @@
 #include <linux/preempt.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/task_stack.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <asm/cpufeature.h>
@@ -47,46 +49,14 @@
 #include <uapi/asm/kvm.h>	/* UD_VECTOR, PF_VECTOR */
 #include <asm/vmx.h>
 
-#include "pv.h"
-#include "pv_regs.h"
-#include "pv_vm.h"
+#include "pv_vcpu.h"
 #include "pv_vmx_ops.h"
 
 /* ---- vCPU ---------------------------------------------------------------- */
 
-#define PV_HAS_RIP	BIT(0)
-#define PV_HAS_RSP	BIT(1)
-#define PV_HAS_RFLAGS	BIT(2)
-#define PV_HAS_FS	BIT(3)
-#define PV_HAS_GS	BIT(4)
-#define PV_HAS_HOST_FS	BIT(5)
-#define PV_DIRTY_ALL	(PV_HAS_RIP | PV_HAS_RSP | PV_HAS_RFLAGS | PV_HAS_FS | PV_HAS_GS | PV_HAS_HOST_FS)
-
 #define PV_GUEST_RFLAGS_USER (X86_EFLAGS_CF | X86_EFLAGS_PF | X86_EFLAGS_AF | X86_EFLAGS_ZF | \
 			      X86_EFLAGS_SF | X86_EFLAGS_TF | X86_EFLAGS_DF | X86_EFLAGS_OF | \
 			      X86_EFLAGS_AC | X86_EFLAGS_ID)
-
-struct pv_vcpu {
-	struct pv_vm *vm;		/* holds a reference */
-	struct mutex lock;		/* one RUN at a time */
-	struct pv_loaded_vmcs lv;
-	struct page *vmcs, *msr_bitmap;
-	struct fpu_guest gfpu;
-	bool gfpu_ok;
-	bool ept_flush;			/* INVEPT before the next entry */
-	int vpid;
-	bool vmcs_ready;		/* controls and constant guest state written */
-	int host_cpu;			/* CPU whose per-CPU host state is in the VMCS */
-	unsigned long host_cr3, host_cr4;
-	u64 host_fs_base;
-
-	/* Guest registers; rip..gs_base are cached VMCS fields (dirty = newer here). */
-	struct pv_regs gpr;
-	u64 rip, rsp, rflags, fs_base, gs_base;
-	unsigned int dirty;
-
-	struct pv_vcpu_stats stats;
-};
 
 struct pv_exit_info {
 	u32 reason;
@@ -500,9 +470,9 @@ static u16 pv_sldt(void)
 	return sel;
 }
 
-static long pv_vcpu_run(struct pv_vcpu *v, struct pv_run __user *urun)
+/* Run the guest until it needs something; *run says what. v->lock held. */
+static long pv_vcpu_run_guest(struct pv_vcpu *v, struct pv_run *run)
 {
-	struct pv_run run;
 	struct pv_exit_info ex;
 	struct desc_ptr gdt;
 	u64 debugctl;
@@ -511,39 +481,25 @@ static long pv_vcpu_run(struct pv_vcpu *v, struct pv_run __user *urun)
 	long ret;
 	int r;
 
-	if (current->mm != v->vm->mm)
-		return -EPERM;
-	if (copy_from_user(&run, urun, sizeof(run)))
-		return -EFAULT;
-	if (!pv_canonical(run.regs.rip) || !pv_canonical(run.regs.rsp) ||
-	    !pv_canonical(run.regs.fs_base) || !pv_canonical(run.regs.gs_base))
-		return -EINVAL;
-	if (!mutex_trylock(&v->lock))
-		return -EBUSY;
-
 	/* Host state that VM exit clobbers, restored before returning to user. */
 	savesegment(ds, ds);
 	savesegment(es, es);
 	savesegment(fs, fs);
 	savesegment(gs, gs);
-	if (fs || gs || pv_sldt()) {	/* 64-bit tasks use FS/GS bases, no LDT */
-		ret = -EOPNOTSUPP;
-		goto unlock;
-	}
+	if (fs || gs || pv_sldt())	/* 64-bit tasks use FS/GS bases, no LDT */
+		return -EOPNOTSUPP;
 	debugctl = get_debugctlmsr();
 	pv_rdmsr(MSR_FS_BASE, v->host_fs_base);
 	if (cpu_feature_enabled(X86_FEATURE_OSPKE))
 		pkru = read_pkru();
 	v->dirty |= PV_HAS_HOST_FS;
 
-	pv_regs_in(v, &run.regs);
-	memset(&run, 0, sizeof(run));	/* regs are filled in again on the way out */
 	v->stats.runs++;
 
 	fpu_swap_kvm_fpstate(&v->gfpu, true);
 	for (;;) {
 		if (signal_pending(current)) {
-			run.exit = PV_EXIT_INTR;
+			run->exit = PV_EXIT_INTR;
 			ret = 0;
 			break;
 		}
@@ -551,7 +507,7 @@ static long pv_vcpu_run(struct pv_vcpu *v, struct pv_run __user *urun)
 		if (ret)
 			break;
 		v->stats.exits++;
-		r = pv_vcpu_handle_exit(v, &ex, &run);
+		r = pv_vcpu_handle_exit(v, &ex, run);
 		if (r) {
 			ret = r < 0 ? r : 0;
 			break;
@@ -571,12 +527,131 @@ static long pv_vcpu_run(struct pv_vcpu *v, struct pv_run __user *urun)
 	if (cpu_feature_enabled(X86_FEATURE_OSPKE) && read_pkru() != pkru)
 		write_pkru(pkru);
 	preempt_enable();
+	return ret;
+}
 
-	pv_regs_out(v, &run.regs);
-unlock:
+static bool pv_regs_valid(const struct pv_vcpu_regs *r)
+{
+	return pv_canonical(r->rip) && pv_canonical(r->rsp) &&
+	       pv_canonical(r->fs_base) && pv_canonical(r->gs_base);
+}
+
+static long pv_vcpu_run(struct pv_vcpu *v, struct pv_run __user *urun)
+{
+	struct pv_run run;
+	long ret;
+
+	if (current->mm != v->vm->mm)
+		return -EPERM;
+	if (copy_from_user(&run, urun, sizeof(run)))
+		return -EFAULT;
+	if (!pv_regs_valid(&run.regs))
+		return -EINVAL;
+	if (!mutex_trylock(&v->lock))
+		return -EBUSY;
+	if (v->managed) {
+		ret = -EINVAL;
+	} else {
+		pv_regs_in(v, &run.regs);
+		memset(&run, 0, sizeof(run));
+		ret = pv_vcpu_run_guest(v, &run);
+		pv_regs_out(v, &run.regs);
+	}
 	mutex_unlock(&v->lock);
 	if (!ret && copy_to_user(urun, &run, sizeof(run)))
 		ret = -EFAULT;
+	return ret;
+}
+
+static long pv_vcpu_start(struct pv_vcpu *v, const struct pv_start __user *ustart)
+{
+	struct pv_start start;
+	long ret = 0;
+
+	if (current->mm != v->vm->mm)
+		return -EPERM;
+	if (copy_from_user(&start, ustart, sizeof(start)))
+		return -EFAULT;
+	if (!pv_regs_valid(&start.regs))
+		return -EINVAL;
+	if (!mutex_trylock(&v->lock))
+		return -EBUSY;
+	if (v->managed) {
+		ret = -EINVAL;
+	} else {
+		pv_regs_in(v, &start.regs);
+		v->fd = start.fd;
+		v->managed = true;
+	}
+	mutex_unlock(&v->lock);
+	return ret;
+}
+
+/* The guest cannot go on: end the process the way the fault natively would. */
+static void pv_vcpu_crash(struct pv_vcpu *v, const struct pv_run *run)
+{
+	int sig = SIGSEGV;
+
+	if (run->exit == PV_EXIT_EXCEPTION) {
+		switch (run->vector) {
+		case DE_VECTOR: case MF_VECTOR: case XM_VECTOR: sig = SIGFPE; break;
+		case DB_VECTOR: case BP_VECTOR: sig = SIGTRAP; break;
+		case UD_VECTOR: sig = SIGILL; break;
+		case AC_VECTOR: sig = SIGBUS; break;
+		}
+	}
+	pr_info_ratelimited(PV_NAME ": %s[%d]: guest stopped: exit %u vector %u reason %u addr 0x%llx rip 0x%llx rsp 0x%llx\n",
+			    current->comm, task_pid_nr(current), run->exit, run->vector,
+			    run->exit_reason, run->addr, v->rip, v->rsp);
+	force_sig(sig);
+}
+
+/* See PV_IOC_RESUME in pv_ioctl.h: returns with the next system call to make. */
+static long pv_vcpu_resume(struct pv_vcpu *v, long result)
+{
+	struct pt_regs *regs = current_pt_regs();
+	struct pv_call call;
+	struct pv_run run;
+	long ret;
+
+	if (current->mm != v->vm->mm)
+		return -EPERM;
+	if (!mutex_trylock(&v->lock))
+		return -EBUSY;
+	if (!v->managed) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+	if (v->pending != PV_PENDING_NONE && pv_relay_end(v, result, &call))
+		goto make_call;
+	for (;;) {
+		memset(&run, 0, sizeof(run));
+		ret = pv_vcpu_run_guest(v, &run);
+		if (ret == -EINTR || (!ret && run.exit == PV_EXIT_INTR)) {
+			/* Deliver the signal, then come back; @result is not used again. */
+			ret = -ERESTARTNOINTR;
+			goto unlock;
+		}
+		if (ret)
+			goto unlock;
+		if (run.exit != PV_EXIT_SYSCALL) {
+			pv_vcpu_crash(v, &run);
+			ret = -ERESTARTNOINTR;
+			goto unlock;
+		}
+		if (pv_relay_begin(v, &call))
+			break;
+	}
+make_call:
+	regs->di = call.arg[0];
+	regs->si = call.arg[1];
+	regs->dx = call.arg[2];
+	regs->r10 = call.arg[3];
+	regs->r8 = call.arg[4];
+	regs->r9 = call.arg[5];
+	ret = call.nr;			/* ends up in rax */
+unlock:
+	mutex_unlock(&v->lock);
 	return ret;
 }
 
@@ -588,6 +663,10 @@ static long pv_vcpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	switch (cmd) {
 	case PV_IOC_RUN:
 		return pv_vcpu_run(v, (struct pv_run __user *)arg);
+	case PV_IOC_START:
+		return pv_vcpu_start(v, (struct pv_start __user *)arg);
+	case PV_IOC_RESUME:
+		return pv_vcpu_resume(v, arg);
 	case PV_IOC_VCPU_STATS:
 		mutex_lock(&v->lock);
 		st = v->stats;
