@@ -109,7 +109,8 @@ Dune の sandbox は syscall ごとに引数を検査するが、`ioctl` や一�
 
 | 対象 | 扱い | 理由 |
 |---|---|---|
-| スレッド (`CLONE_VM`)、シグナルハンドラの登録 | ENOSYS (`SIG_IGN` / `SIG_DFL` は可) | 対象のコードが VM の外で動く |
+| スレッド (`CLONE_VM`) | ENOSYS | 対象のコードが VM の外で動く |
+| シグナル関係 (`sigaction`、`sigprocmask`、`sigreturn`、`sigaltstack`、`ppoll` などのマスク) | モジュールが処理する (後の節) | 同上 |
 | fork / exec | 中継し、子も VM に入れる (次の節) | 同上 |
 | 他プロセスへの `process_vm_readv/writev` | EPERM | VM に入る前の `pv-run` を書き換えられる |
 | `/proc/<pid>/mem` を開く | EACCES (開いた実体で判定。リンク、dirfd、bind mount でも検出) | ページの権限を無視して書ける |
@@ -123,7 +124,7 @@ Dune の sandbox は syscall ごとに引数を検査するが、`ioctl` や一�
 - スタックは自動で伸びないので、最初から `RLIMIT_STACK` (上限 64 MiB) の大きさで確保する。
 - `pv-run` に直接スクリプト (`#!`) は渡せない (VM 内からの exec なら動く)。
 - guest が落ちたときは、ネイティブと同じシグナルでプロセスを終え、理由を dmesg に出す。
-- スレッド対応 (M6) では、sigaction の検査と open 後の検査が別スレッドと競合するので見直す。
+- スレッド対応 (M6.3) では、open 後の検査が別スレッドと競合するので見直す。
 
 ### fork と exec (kmod/pv_proc.c)
 
@@ -140,9 +141,26 @@ VM 内のプログラムが起動したプロセスも、必ず VM 内で動く�
   `posix_spawn` の戻り値ではなく終了コード 127 で分かる。
 - `--shuffle` は exec 先に引き継がない。setuid は効かない。32 ビットのプログラムは EACCES。
 - root でなくなったプロセスは exec できない (`/dev/procvisor` を開けない)。
-- シグナルハンドラがないので、`dash` の `&` と `wait` は止まる。`bash` は動く。
 
 時間 (nested 上の参考値): fork 0.2 ms → 3.4 ms、fork + exec 0.5 ms → 5.7 ms。
+
+### シグナル (kmod/pv_signal.c)
+
+カーネルにハンドラを呼ばせると VM の外で動き、中継ループのレジスタが対象の書けるメモリに保存される。
+そこで、ハンドラのあるシグナルはホスト側で**常にブロック**し、カーネルには溜めるだけにさせる。
+
+1. 到着は signalfd と同じ通知 (`sighand->signalfd_wqh`) で知る。
+2. `task_work_add(TWA_SIGNAL)` でホスト側スレッドを syscall や guest から抜けさせる。
+   ユーザー空間へ戻る直前に中継ループの位置を見て、まだ発行していない syscall は取り消し、
+   中断された syscall の結果はカーネルの再実行処理に渡さず、モジュールが EINTR か再実行かを決める。
+3. モジュールがシグナルを取り出し、guest のスタックに guest のレジスタだけを保存してハンドラを始める。
+   `rt_sigreturn` も guest のレジスタしか変えないので、フレームを偽造しても脱出には使えない。
+
+- ハンドラのないシグナルは、これまでどおりカーネルが処理する。
+- 万一カーネルがハンドラを呼ぼうとしても、中継ループの rsp は 0 なのでプロセスが終了するだけ。
+- XoM 違反 (コードの読み取り) は `SIGSEGV` のハンドラがあっても必ず終了させる。生き残れると何度でも試せるため。
+- exec 先へのマスクは `pv-run --sigmask` で渡す (ホスト側のマスクにはハンドラの分が混ざっているため)。
+- 制約: `io_pgetevents` のマスク指定は ENOSYS。フォールト時の `si_code` は一部簡略。
 
 ### XoM (`pv-run --xom=off|log|enforce`、既定は off)
 
@@ -220,8 +238,8 @@ XoM の効果を示すには、メモリ上のコードがファイルと違う�
 | M5.1 | vDSO と中継ループのページを guest で実行できなくする | 両方を実行するテストが `enforce` で止まる (済、`tests/xom.sh`) |
 | M5.2 | 関数単位の並べ替え (`--shuffle`) と攻撃の実演 | 片方だけでは破られ、両方で止まる (済、`tests/demo.sh`) |
 | M6.1 | fork / exec の継承 | シェル、gcc、make などがネイティブと同じ結果で、子も VM 内で動く (済、`tests/proc.sh`) |
-| M6.2 | シグナルハンドラ | ハンドラが VM 内で動き、`dash` の `wait` と `xargs` がネイティブと同じになる |
-| M6.3 | スレッド | open と sigaction の検査の競合をなくし、pthread を使うプログラムが動く |
+| M6.2 | シグナルハンドラ | ハンドラが VM 内で動き、`dash` の `wait` と `xargs` がネイティブと同じになる (済、`tests/sig.sh`) |
+| M6.3 | スレッド | open の検査の競合をなくし、pthread を使うプログラムが動く |
 | M7 | 評価 | nested 上なので性能は参考値 |
 
 ## ksm から引き継ぐ教訓 (最初から守る)

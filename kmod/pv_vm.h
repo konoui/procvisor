@@ -43,6 +43,7 @@ struct pv_vm {
 	struct file *runner;		/* pv-run */
 	struct list_head node;		/* on pv_managed if there is a runner */
 	const void *exec_bprm;		/* the exec that was redirected to pv-run */
+	u64 exec_mask;			/* signal mask to pass on to it */
 
 	enum pv_xom_mode xom;
 	struct maple_tree xo;		/* VA ranges that are execute-only for the guest */

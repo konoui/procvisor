@@ -82,7 +82,24 @@ static int streq(const char *a, const char *b)
 	return *a == *b;
 }
 
+static int starts_with(const char *s, const char *prefix)
+{
+	while (*prefix && *s == *prefix)
+		s++, prefix++;
+	return !*prefix;
+}
+
 /* ---- setup -------------------------------------------------------------------- */
+
+/* Also from pv_load_binary(): the mask of the program that called exec. */
+static void set_sigmask(const char *hex)
+{
+	u64 mask = 0;
+
+	for (; *hex; hex++)
+		mask = mask << 4 | (*hex <= '9' ? *hex - '0' : *hex - 'a' + 10);
+	SYS(rt_sigprocmask, 2 /* SIG_SETMASK */, &mask, 0, sizeof(mask));
+}
 
 static int open_program(const char *name, char **envp)
 {
@@ -298,6 +315,8 @@ __attribute__((noreturn)) void rt_main(u64 *sp)
 			rt_xom = PV_XOM_ENFORCE;
 		else if (streq(argv[1], "--shuffle"))
 			rt_shuffle = 1;
+		else if (starts_with(argv[1], "--sigmask="))
+			set_sigmask(argv[1] + 10);
 		else if (streq(argv[1], "--exec") && argc > 2) {
 			/* From pv_load_binary(): the path, then argv[0]. */
 			path = argv[2];

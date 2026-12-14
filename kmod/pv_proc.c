@@ -41,6 +41,7 @@ struct pv_fork {
 	enum pv_xom_mode xom;
 	struct maple_tree xo;
 	struct file *runner;
+	struct pv_sigstate sig;		/* a copy; with its own acts */
 	unsigned int fpu_size;
 	u8 fpu[] __aligned(64);
 };
@@ -50,6 +51,7 @@ static void pv_fork_free(struct pv_fork *f)
 	mtree_destroy(&f->xo);
 	if (f->runner)
 		fput(f->runner);
+	kvfree(f->sig.acts);
 	kvfree(f);
 }
 
@@ -84,6 +86,12 @@ static int pv_fork_prepare(struct pv_vcpu *v, u64 flags, u64 stack, u64 tls)
 	if (ret) {
 		kvfree(f);
 		return ret;
+	}
+	f->sig = v->sig;
+	f->sig.acts = kvmemdup(v->sig.acts, sizeof(*v->sig.acts), GFP_KERNEL_ACCOUNT);
+	if (!f->sig.acts) {
+		pv_fork_free(f);
+		return -ENOMEM;
 	}
 	f->gpr = v->gpr;
 	f->gpr.rax = 0;
@@ -219,6 +227,9 @@ int pv_fork_child(struct pv_vcpu *parent, u64 id, struct pv_call *call)
 	if (WARN_ON_ONCE(v->gfpu.fpstate->size != f->fpu_size))
 		goto free_vcpu;
 	memcpy(&v->gfpu.fpstate->regs, f->fpu, f->fpu_size);
+	ret = pv_signal_init(v, &f->sig);
+	if (ret)
+		goto free_vcpu;
 	v->fd = parent->fd;
 	v->managed = true;
 	v->pending = PV_PENDING_CHILD_DUP;
@@ -320,6 +331,7 @@ static int pv_load_binary(struct linux_binprm *bprm)
 	const struct elfhdr *eh = (const struct elfhdr *)bprm->buf;
 	struct pv_vm *vm = pv_current_vm();
 	struct file *file;
+	char mask[40];
 	int ret;
 
 	if (!vm || vm->exec_bprm == bprm)	/* this is pv-run itself */
@@ -332,10 +344,16 @@ static int pv_load_binary(struct linux_binprm *bprm)
 	if (bprm->interp_flags & BINPRM_FLAGS_PATH_INACCESSIBLE)
 		return -ENOENT;
 
-	/* pv-run --xom=MODE --exec PATH, followed by argv as it is */
+	/*
+	 * pv-run --xom=MODE --sigmask=HEX --exec PATH, followed by argv as it
+	 * is. The host thread's own mask has the signals with handlers in it.
+	 */
+	snprintf(mask, sizeof(mask), "--sigmask=%llx", vm->exec_mask);
 	ret = pv_push_arg(bprm, bprm->interp);
 	if (!ret)
 		ret = pv_push_arg(bprm, "--exec");
+	if (!ret)
+		ret = pv_push_arg(bprm, mask);
 	if (!ret)
 		ret = pv_push_arg(bprm, modes[vm->xom]);
 	if (!ret)

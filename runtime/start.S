@@ -46,7 +46,7 @@ rt_leave:
  * The relay loop, copied to a page of its own (see PV_IOC_RESUME). The state
  * is in registers the kernel preserves: rbx.
  */
-	.globl rt_loop, rt_loop_end
+	.globl rt_loop, rt_loop_end, rt_loop_resumed, rt_loop_call
 rt_loop:
 	mov	$__NR_munmap, %eax	/* remove pv-run */
 	mov	%r12, %rdi
@@ -69,8 +69,11 @@ rt_loop:
 	mov	%ebx, %edi
 	mov	$RT_IOC_RESUME, %esi
 	syscall				/* run the guest up to a system call */
+	/* The module knows the layout from here, see PV_LOOP_CALL and pv-run.lds. */
+rt_loop_resumed:
 	test	%rax, %rax
 	js	9f
+rt_loop_call:
 	syscall				/* make it */
 	mov	%rax, %rdx
 	jmp	1b

@@ -478,6 +478,11 @@ static int pv_vcpu_handle_exit(struct pv_vcpu *v, struct pv_exit_info *ex, struc
 
 /* ---- ioctls ------------------------------------------------------------------ */
 
+u64 pv_guest_rflags(u64 rflags)
+{
+	return (rflags & PV_GUEST_RFLAGS_USER) | X86_EFLAGS_FIXED | X86_EFLAGS_IF;
+}
+
 static void pv_regs_in(struct pv_vcpu *v, const struct pv_vcpu_regs *r)
 {
 	v->gpr = (struct pv_regs) {
@@ -488,7 +493,7 @@ static void pv_regs_in(struct pv_vcpu *v, const struct pv_vcpu_regs *r)
 	};
 	v->rip = r->rip;
 	v->rsp = r->rsp;
-	v->rflags = (r->rflags & PV_GUEST_RFLAGS_USER) | X86_EFLAGS_FIXED | X86_EFLAGS_IF;
+	v->rflags = pv_guest_rflags(r->rflags);
 	v->fs_base = r->fs_base;
 	v->gs_base = r->gs_base;
 	v->dirty |= PV_HAS_RIP | PV_HAS_RSP | PV_HAS_RFLAGS | PV_HAS_FS | PV_HAS_GS;
@@ -629,6 +634,8 @@ static long pv_vcpu_start(struct pv_vcpu *v, const struct pv_start __user *ustar
 	} else {
 		pv_regs_in(v, &start.regs);
 		ret = pv_vm_manage(v->vm);
+		if (!ret)
+			ret = pv_signal_init(v, NULL);
 		if (!ret) {
 			v->fd = start.fd;
 			v->managed = true;
@@ -638,8 +645,8 @@ static long pv_vcpu_start(struct pv_vcpu *v, const struct pv_start __user *ustar
 	return ret;
 }
 
-/* The guest cannot go on: end the process the way the fault natively would. */
-static void pv_vcpu_crash(struct pv_vcpu *v, const struct pv_run *run)
+/* The guest cannot go on: false if the process ends, like it natively would. */
+static bool pv_vcpu_fault(struct pv_vcpu *v, const struct pv_run *run)
 {
 	int sig = SIGSEGV;
 
@@ -651,10 +658,13 @@ static void pv_vcpu_crash(struct pv_vcpu *v, const struct pv_run *run)
 		case AC_VECTOR: sig = SIGBUS; break;
 		}
 	}
+	if (pv_signal_fault(v, sig, run))
+		return true;
 	pr_info_ratelimited(PV_NAME ": %s[%d]: guest stopped: exit %u vector %u reason %u addr 0x%llx rip 0x%llx rsp 0x%llx\n",
 			    current->comm, task_pid_nr(current), run->exit, run->vector,
 			    run->exit_reason, run->addr, v->rip, v->rsp);
 	force_sig(sig);
+	return false;
 }
 
 static void pv_vcpu_set_call(struct pt_regs *regs, const struct pv_call *call)
@@ -672,6 +682,7 @@ static long pv_vcpu_resume(struct pv_vcpu *v, long result)
 {
 	struct pt_regs *regs = current_pt_regs();
 	struct pv_call call;
+	bool cancelled, spurious;
 	struct pv_run run;
 	long ret;
 
@@ -693,9 +704,24 @@ static long pv_vcpu_resume(struct pv_vcpu *v, long result)
 	}
 	if (!mutex_trylock(&v->lock))
 		return -EBUSY;
-	if (v->pending != PV_PENDING_NONE && pv_relay_end(v, result, &call))
-		goto make_call;
+	pv_signal_resume(v, regs, &cancelled, &spurious);
+	if (v->pending != PV_PENDING_NONE) {
+		if (!cancelled && result == -EINTR && spurious && pv_relay_repeatable(v))
+			result = -ERESTARTNOINTR;
+		if (cancelled || (result <= -ERESTARTSYS && result >= -ERESTART_RESTARTBLOCK)) {
+			if (pv_relay_interrupted(v, result, cancelled)) {
+				call = v->call;
+				goto make_call;
+			}
+		} else if (pv_relay_end(v, result, &call)) {
+			goto make_call;
+		}
+	}
 	for (;;) {
+		if (pv_signal_deliver(v)) {
+			ret = -ERESTARTNOINTR;	/* to be killed */
+			goto unlock;
+		}
 		memset(&run, 0, sizeof(run));
 		ret = pv_vcpu_run_guest(v, &run);
 		if (ret == -EINTR || (!ret && run.exit == PV_EXIT_INTR)) {
@@ -706,7 +732,8 @@ static long pv_vcpu_resume(struct pv_vcpu *v, long result)
 		if (ret)
 			goto unlock;
 		if (run.exit != PV_EXIT_SYSCALL) {
-			pv_vcpu_crash(v, &run);
+			if (pv_vcpu_fault(v, &run))
+				continue;
 			ret = -ERESTARTNOINTR;
 			goto unlock;
 		}
@@ -714,6 +741,7 @@ static long pv_vcpu_resume(struct pv_vcpu *v, long result)
 			break;
 	}
 make_call:
+	v->call = call;
 	pv_vcpu_set_call(regs, &call);
 	regs->r12 = v->fork_id;		/* a child starts with a copy of this */
 	ret = call.nr;			/* ends up in rax */
@@ -747,6 +775,7 @@ static long pv_vcpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 void pv_vcpu_free(struct pv_vcpu *v)
 {
 	pv_fork_drop_all(v);
+	pv_signal_free(v);
 	if (v->lv.pa)
 		pv_vmcs_release(&v->lv);
 	if (v->vmcs)

@@ -58,9 +58,9 @@ step programs
 same pipeline sh -c 'ls /usr/bin | sort -r | head -5; echo $?'
 same substitution bash -c 'for i in $(seq 20); do echo "$i: $(echo $((i * i)) | tr 0-9 a-j)"; done'
 same background bash -c 'for i in 1 2 3; do (sleep 0.$i; echo $i) & done; wait; echo done'
+same dash-wait dash -c 'for i in 1 2 3; do (sleep 0.$i; echo $i) & done; wait; echo done'
 same find-exec sh -c 'find /etc -maxdepth 1 -name "*.conf" -exec wc -c {} \; | sort'
-# xargs complains that it cannot install signal handlers.
-same xargs sh -c 'seq 200 | xargs -n 10 -P 4 echo 2> /dev/null | sort'
+same xargs sh -c 'seq 200 | xargs -n 10 -P 4 echo | sort'
 same gcc sh -c 'cd /tmp; echo "int main(void) { return 7; }" > pv_c.c; gcc -O2 -o pv_c pv_c.c && ./pv_c; echo $?'
 same make sh -c 'cd /tmp; printf "a: b\n\t@echo a; cat b | wc -c\nb:\n\t@seq 9 > b\n" > pv_mk; make -B -f pv_mk'
 same tar sh -c 'tar czf - /etc/ssh 2> /dev/null | tar tzf - | sort'

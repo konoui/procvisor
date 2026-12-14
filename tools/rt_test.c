@@ -76,7 +76,6 @@ static int find_loop(void)
 	return loop != NULL;
 }
 
-static void on_signal(int sig) { (void)sig; }
 static void *thread(void *arg) { return arg; }
 
 static void test_kernel_access(void)
@@ -145,14 +144,12 @@ static void test_mappings(void)
 
 static void test_escape(void)
 {
-	struct sigaction sa = { .sa_handler = on_signal };
+	struct sigaction sa = { .sa_handler = SIG_IGN };
 	pthread_t t;
 	int r;
 
 	r = pthread_create(&t, NULL, thread, NULL);
 	CHECK("pthread_create", r != 0, "failed with %s", strerrorname_np(r));
-	REFUSED("signal-handler", sigaction(SIGUSR1, &sa, NULL), ENOSYS);
-	sa.sa_handler = SIG_IGN;
 	CHECK("signal-ignore", !sigaction(SIGUSR1, &sa, NULL) && !raise(SIGUSR1), "still here");
 	REFUSED("io_uring", syscall(SYS_io_uring_setup, 1, NULL), ENOSYS);
 	REFUSED("userfaultfd", syscall(SYS_userfaultfd, 0), ENOSYS);

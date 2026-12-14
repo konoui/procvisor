@@ -8,6 +8,7 @@
 
 #include "pv.h"
 #include "pv_regs.h"
+#include "pv_signal.h"
 #include "pv_vm.h"
 
 #define PV_HAS_RIP	BIT(0)
@@ -25,10 +26,15 @@ enum pv_pending {
 	PV_PENDING_RESULT,	/* just hand it to the guest */
 	PV_PENDING_OPEN,	/* check the new file */
 	PV_PENDING_CLOSE_RANGE,	/* then close the part above our fd */
+	PV_PENDING_CLOSE_ABOVE,
 	PV_PENDING_MAP,		/* note which memory is execute-only now */
 	PV_PENDING_FORK,	/* forget the child's state if there is no child */
 	PV_PENDING_CHILD_DUP,	/* in a new child: close the temporary fd */
 	PV_PENDING_CHILD_CLOSE,	/* ... and return 0 from fork */
+};
+
+struct pv_call {
+	u64 nr, arg[6];
 };
 
 struct pv_vcpu {
@@ -63,6 +69,8 @@ struct pv_vcpu {
 	int fd;				/* this vCPU's fd in the process */
 	enum pv_pending pending;	/* what to do with the result of the system call */
 	unsigned int close_hi, close_flags;
+	struct pv_call call;		/* the one user space is to make */
+	struct pv_sigstate sig;
 
 	/* pv_proc.c: children that have not yet asked for their state. */
 	spinlock_t fork_lock;
@@ -76,8 +84,10 @@ struct pv_vcpu *pv_vcpu_new(struct pv_vm *vm);	/* ERR_PTR */
 int pv_vcpu_getfd(struct pv_vcpu *v);		/* consumes @v only on success */
 void pv_vcpu_free(struct pv_vcpu *v);
 
+/* Registers as the guest may set them (pv_vcpu.c). */
+u64 pv_guest_rflags(u64 rflags);
+
 /* pv_proc.c */
-struct pv_call;
 bool pv_relay_fork(struct pv_vcpu *v, struct pv_call *call);
 void pv_fork_failed(struct pv_vcpu *v);
 void pv_fork_drop_all(struct pv_vcpu *v);
@@ -89,11 +99,15 @@ int pv_fork_child(struct pv_vcpu *parent, u64 id, struct pv_call *call);
  * to make it (or another one) with the registers in *call; v->pending is set.
  * False: done, the result is in v->gpr.rax.
  */
-struct pv_call {
-	u64 nr, arg[6];
-};
 bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call);
 /* Its result. Same return value: true if one more call is needed. */
 bool pv_relay_end(struct pv_vcpu *v, long result, struct pv_call *call);
+/*
+ * The call was interrupted or, if @cancelled, never made. True: make it again
+ * as it was; false: v->sig.restart says what to do after signal delivery.
+ */
+bool pv_relay_interrupted(struct pv_vcpu *v, long result, bool cancelled);
+/* A call that fails with EINTR and may simply be repeated. */
+bool pv_relay_repeatable(const struct pv_vcpu *v);
 
 #endif /* PV_VCPU_H */
