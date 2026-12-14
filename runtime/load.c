@@ -135,6 +135,11 @@ void rt_load(const char *path, int fd, struct rt_image *img)
 
 	img->nr_code = 0;
 	load_one(path, fd, &prog, img);
+	if (rt_shuffle) {
+		if (prog.interp[0])
+			rt_die("--shuffle needs a static program:", path, 0);
+		prog.entry = rt_shuffle_code(path, fd, prog.bias);
+	}
 	img->entry = img->start = prog.entry;
 	img->phdr = prog.phdr;
 	img->phnum = prog.phnum;

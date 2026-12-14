@@ -16,6 +16,7 @@ kmod/          カーネルモジュール
   pv_probe.c   M0: VMX/EPT 機能の確認
   pv_*.c       pv.ko 本体 (/dev/procvisor)
 runtime/       pv-run: 対象プログラムを VM 内で起動するローダー
+demo/          脆弱なプログラムと攻撃スクリプト (並べ替え + XoM の実演)
 tools/pvctl.c  /dev/procvisor の操作
 tests/mN.sh    各マイルストーンのテスト (インスタンス上で root で実行)
 scripts/ec2/   使い捨てインスタンスでのテスト実行と後始末

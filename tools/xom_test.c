@@ -8,6 +8,8 @@
  *   xom_test read-mmap    reads code it made executable itself
  *   xom_test exec-none    runs code after mprotect(PROT_NONE): ends always
  *   xom_test exec-moved   runs code at the address mremap() moved it from
+ *   xom_test exec-vdso    runs code the kernel mapped, and that is readable
+ *   xom_test exec-loop    runs pv-run's relay loop, also readable
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -18,6 +20,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PG	4096UL
@@ -39,6 +42,23 @@ static const unsigned char ret43[] = { 0xb8, 43, 0, 0, 0, 0xc3 };
 __attribute__((noinline)) static int secret(int x) { return x * 3 + 1; }
 
 static int call(void *p) { return ((int (*)(void))p)(); }
+
+/* The executable mapping called @name, "" for the anonymous one. */
+static void *find_exec(const char *name)
+{
+	char line[512], perm[8], path[256];
+	FILE *f = fopen("/proc/self/maps", "r");
+	unsigned long a;
+
+	while (f && fgets(line, sizeof(line), f)) {
+		path[0] = 0;
+		if (sscanf(line, "%lx-%*x %7s %*s %*s %*s %255s", &a, perm, path) >= 2 &&
+		    perm[2] == 'x' && !strcmp(path, name))
+			return (void *)a;
+	}
+	printf("no such mapping\n");
+	exit(3);
+}
 
 static void *make_code(void)
 {
@@ -99,6 +119,15 @@ static void test_all(void)
 	moved = mremap(code, 2 * PG, 2 * PG, MREMAP_MAYMOVE | MREMAP_FIXED, (char *)code + 2 * PG);
 	CHECK("move-code-and-data", moved == MAP_FAILED && errno == EFAULT, "%s", strerror(errno));
 
+	{
+		struct timespec a, b;
+
+		CHECK("clock", !clock_gettime(CLOCK_MONOTONIC, &a) && !usleep(1000) &&
+		      !clock_gettime(CLOCK_MONOTONIC, &b) &&
+		      (b.tv_sec - a.tv_sec) * 1000000000L + b.tv_nsec - a.tv_nsec >= 1000000,
+		      "goes on without the vDSO");
+	}
+
 	h = dlopen("libm.so.6", RTLD_NOW);
 	cosine = h ? (double (*)(double))dlsym(h, "cos") : NULL;
 	CHECK("dlopen", cosine && cosine(0.0) == 1.0, "cos(0) works");
@@ -143,6 +172,10 @@ int main(int argc, char **argv)
 		mremap(code, PG, PG, MREMAP_MAYMOVE | MREMAP_FIXED, (char *)code + PG);
 		return call(code);
 	}
+	if (!strcmp(mode, "exec-vdso"))
+		return call(find_exec("[vdso]"));
+	if (!strcmp(mode, "exec-loop"))
+		return call(find_exec(""));
 	test_all();
 	printf("PV_XOM %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
 	return failures ? 1 : 0;

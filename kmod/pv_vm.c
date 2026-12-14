@@ -250,7 +250,7 @@ int pv_vm_fault(struct pv_vm *vm, u64 gpa, u64 va, enum pv_access acc, bool *flu
 	struct vm_area_struct *vma;
 	struct page *page = NULL;
 	unsigned long flags, seq;
-	bool writable = false, pfnmap, xo = pv_vm_is_xo(vm, va);
+	bool writable = false, pfnmap, exec, xo = pv_vm_is_xo(vm, va);
 	u64 *slot, perm, need, cur, pa, mt = PV_EPT_MT_WB;
 	long n = 1;
 	int ret = 0;
@@ -271,8 +271,13 @@ int pv_vm_fault(struct pv_vm *vm, u64 gpa, u64 va, enum pv_access acc, bool *flu
 		return -EFAULT;
 	}
 	flags = vma->vm_flags;
+	/*
+	 * With XoM, code that can be read must not run: that leaves out what is
+	 * executable without the guest having mapped it (vDSO, relay loop).
+	 */
+	exec = (flags & VM_EXEC) && (!vm->xom || (flags & VM_WRITE));
 	if (xo ? !(flags & VM_MAYEXEC) || (flags & (VM_IO | VM_PFNMAP)) :
-	    (write && !(flags & VM_WRITE)) || (fetch && !(flags & VM_EXEC)) ||
+	    (write && !(flags & VM_WRITE)) || (fetch && !exec) ||
 	    (!write && !fetch && !(flags & VM_READ))) {
 		mmap_read_unlock(mm);
 		return -EFAULT;
@@ -308,7 +313,7 @@ int pv_vm_fault(struct pv_vm *vm, u64 gpa, u64 va, enum pv_access acc, bool *flu
 	perm = PV_EPT_R;
 	if (writable && (flags & VM_WRITE))
 		perm |= PV_EPT_W;
-	if (flags & VM_EXEC)
+	if (exec)
 		perm |= PV_EPT_X;
 	need = write ? PV_EPT_W : fetch ? PV_EPT_X : PV_EPT_R;
 	if (xo)

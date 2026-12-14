@@ -64,6 +64,10 @@ struct rt_image {
 	struct pv_range code[16];
 };
 extern int rt_xom;		/* enum pv_xom_mode */
+extern int rt_shuffle;
 void rt_load(const char *path, int fd, struct rt_image *img);
+
+/* shuffle.c: reorder the functions of a mapped program; returns its new entry */
+u64 rt_shuffle_code(const char *path, int fd, u64 bias);
 
 #endif /* RT_H */

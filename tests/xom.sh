@@ -56,6 +56,9 @@ ends write-code           enforce write      139 "exit 8"
 ends read-own-mmap        enforce read-mmap  139 "exit 8"
 ends exec-after-prot-none enforce exec-none  139 "exit 4"
 ends exec-after-mremap    enforce exec-moved 139 "exit 4"
+# Fetches fail right at the address that was called.
+ends exec-vdso            enforce exec-vdso  139 'exit 4 .*addr \(0x[0-9a-f]*000\) rip \1'
+ends exec-relay-loop      enforce exec-loop  139 'exit 4 .*addr \(0x[0-9a-f]*000\) rip \1'
 ends write-code-log       log     write      139 "exit 8"
 $PVCTL xomlog > /dev/null
 ends read-code-log        log     read       0

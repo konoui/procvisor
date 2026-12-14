@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* pv-run [--xom=off|log|enforce] PROGRAM [ARG...]: see rt.h. */
+/* pv-run [--xom=off|log|enforce] [--shuffle] PROGRAM [ARG...]: see rt.h. */
 #include <linux/auxvec.h>
 #include <linux/fcntl.h>
 #include <linux/mman.h>
@@ -22,6 +22,7 @@ __attribute__((aligned(4096))) char rt_stack[16 * 4096];
 __asm__(".globl rt_stack_top\n.set rt_stack_top, rt_stack + 65536\n");
 
 int rt_xom = PV_XOM_OFF;
+int rt_shuffle;
 
 /* ---- helpers ------------------------------------------------------------------ */
 
@@ -204,6 +205,9 @@ static u64 build_stack(int argc, char **argv, char **envp, const u64 *auxv,
 	for (i = 0; auxv[i] != AT_NULL && i < 2 * (MAX_AUXV - 1); i += 2) {
 		u64 v = auxv[i + 1];
 
+		/* The vDSO is not execute-only, so it may not run. */
+		if (rt_xom && auxv[i] == AT_SYSINFO_EHDR)
+			continue;
 		switch (auxv[i]) {
 		case AT_PHDR:	v = img->phdr; break;
 		case AT_PHNUM:	v = img->phnum; break;
@@ -289,13 +293,15 @@ __attribute__((noreturn)) void rt_main(u64 *sp)
 			rt_xom = PV_XOM_LOG;
 		else if (streq(argv[1], "--xom=enforce"))
 			rt_xom = PV_XOM_ENFORCE;
+		else if (streq(argv[1], "--shuffle"))
+			rt_shuffle = 1;
 		else
 			rt_die("unknown option", argv[1], 0);
 		argc--;
 		argv++;
 	}
 	if (argc < 2) {
-		rt_print("usage: pv-run [--xom=off|log|enforce] PROGRAM [ARG...]\n");
+		rt_print("usage: pv-run [--xom=off|log|enforce] [--shuffle] PROGRAM [ARG...]\n");
 		SYS(exit_group, 2);
 	}
 	while (*auxv++)
