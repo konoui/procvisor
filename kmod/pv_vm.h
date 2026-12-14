@@ -39,6 +39,11 @@ struct pv_vm {
 	struct pv_ept ept;		/* leaves: under mmu_lock */
 	cpumask_var_t ept_used;		/* CPUs that may cache translations of this EPTP */
 
+	/* Set by PV_IOC_START, inherited on fork: see pv_proc.c. */
+	struct file *runner;		/* pv-run */
+	struct list_head node;		/* on pv_managed if there is a runner */
+	const void *exec_bprm;		/* the exec that was redirected to pv-run */
+
 	enum pv_xom_mode xom;
 	struct maple_tree xo;		/* VA ranges that are execute-only for the guest */
 
@@ -52,6 +57,7 @@ struct pv_vm {
 	struct pv_vm_stats stats;
 };
 
+struct pv_vm *pv_vm_new(void);		/* for current->mm; ERR_PTR */
 void pv_vm_get(struct pv_vm *vm);
 void pv_vm_put(struct pv_vm *vm);	/* may sleep */
 bool pv_vm_gpa_to_va(struct pv_vm *vm, u64 gpa, u64 *va);
@@ -74,6 +80,13 @@ static inline bool pv_vm_is_xo(struct pv_vm *vm, u64 va)
 {
 	return vm->xom && mtree_load(&vm->xo, va);
 }
+
+/* pv_proc.c */
+int pv_proc_init(void);
+void pv_proc_exit(void);
+int pv_vm_manage(struct pv_vm *vm);	/* the caller is pv-run */
+void pv_vm_inherit(struct pv_vm *vm, struct file *runner);
+void pv_vm_unmanage(struct pv_vm *vm);
 
 /* pv_vcpu.c */
 long pv_vcpu_create(struct pv_vm *vm);

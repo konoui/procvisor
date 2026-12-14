@@ -628,8 +628,11 @@ static long pv_vcpu_start(struct pv_vcpu *v, const struct pv_start __user *ustar
 		ret = -EINVAL;
 	} else {
 		pv_regs_in(v, &start.regs);
-		v->fd = start.fd;
-		v->managed = true;
+		ret = pv_vm_manage(v->vm);
+		if (!ret) {
+			v->fd = start.fd;
+			v->managed = true;
+		}
 	}
 	mutex_unlock(&v->lock);
 	return ret;
@@ -654,6 +657,16 @@ static void pv_vcpu_crash(struct pv_vcpu *v, const struct pv_run *run)
 	force_sig(sig);
 }
 
+static void pv_vcpu_set_call(struct pt_regs *regs, const struct pv_call *call)
+{
+	regs->di = call->arg[0];
+	regs->si = call->arg[1];
+	regs->dx = call->arg[2];
+	regs->r10 = call->arg[3];
+	regs->r8 = call->arg[4];
+	regs->r9 = call->arg[5];
+}
+
 /* See PV_IOC_RESUME in pv_ioctl.h: returns with the next system call to make. */
 static long pv_vcpu_resume(struct pv_vcpu *v, long result)
 {
@@ -662,14 +675,24 @@ static long pv_vcpu_resume(struct pv_vcpu *v, long result)
 	struct pv_run run;
 	long ret;
 
-	if (current->mm != v->vm->mm)
-		return -EPERM;
+	if (!READ_ONCE(v->managed))
+		return -EINVAL;
+	if (current->mm != v->vm->mm) {
+		/* A forked child, still with its parent's vCPU. */
+		ret = pv_fork_child(v, regs->r12, &call);
+		if (ret == -ERESTARTNOINTR)
+			return ret;
+		if (ret) {
+			pr_info_ratelimited(PV_NAME ": %s[%d]: cannot set up the child: %ld\n",
+					    current->comm, task_pid_nr(current), ret);
+			force_sig(SIGKILL);
+			return -ERESTARTNOINTR;
+		}
+		pv_vcpu_set_call(regs, &call);
+		return call.nr;
+	}
 	if (!mutex_trylock(&v->lock))
 		return -EBUSY;
-	if (!v->managed) {
-		ret = -EINVAL;
-		goto unlock;
-	}
 	if (v->pending != PV_PENDING_NONE && pv_relay_end(v, result, &call))
 		goto make_call;
 	for (;;) {
@@ -691,12 +714,8 @@ static long pv_vcpu_resume(struct pv_vcpu *v, long result)
 			break;
 	}
 make_call:
-	regs->di = call.arg[0];
-	regs->si = call.arg[1];
-	regs->dx = call.arg[2];
-	regs->r10 = call.arg[3];
-	regs->r8 = call.arg[4];
-	regs->r9 = call.arg[5];
+	pv_vcpu_set_call(regs, &call);
+	regs->r12 = v->fork_id;		/* a child starts with a copy of this */
 	ret = call.nr;			/* ends up in rax */
 unlock:
 	mutex_unlock(&v->lock);
@@ -725,8 +744,9 @@ static long pv_vcpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	}
 }
 
-static void pv_vcpu_free(struct pv_vcpu *v)
+void pv_vcpu_free(struct pv_vcpu *v)
 {
+	pv_fork_drop_all(v);
 	if (v->lv.pa)
 		pv_vmcs_release(&v->lv);
 	if (v->vmcs)
@@ -754,19 +774,21 @@ static const struct file_operations pv_vcpu_fops = {
 	.llseek = noop_llseek,
 };
 
-/* Returns a new vCPU fd. The caller's fd keeps @vm alive during the call. */
-long pv_vcpu_create(struct pv_vm *vm)
+/* Takes its own reference to @vm. */
+struct pv_vcpu *pv_vcpu_new(struct pv_vm *vm)
 {
 	struct pv_vcpu *v;
-	int ret, fd;
+	int ret;
 
 	v = kzalloc(sizeof(*v), GFP_KERNEL_ACCOUNT);
 	if (!v)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 	pv_vm_get(vm);
 	v->vm = vm;
 	mutex_init(&v->lock);
 	INIT_LIST_HEAD(&v->lv.node);
+	spin_lock_init(&v->fork_lock);
+	INIT_LIST_HEAD(&v->forks);
 	v->lv.cpu = -1;
 	v->host_cpu = -1;
 
@@ -788,14 +810,26 @@ long pv_vcpu_create(struct pv_vm *vm)
 		goto fail;
 	v->gfpu_ok = true;
 	v->lv.pa = page_to_phys(v->vmcs);
-
-	fd = anon_inode_getfd("procvisor-vcpu", &pv_vcpu_fops, v, O_RDWR | O_CLOEXEC);
-	if (fd < 0) {
-		ret = fd;
-		goto fail;
-	}
-	return fd;
+	return v;
 fail:
 	pv_vcpu_free(v);
-	return ret;
+	return ERR_PTR(ret);
+}
+
+int pv_vcpu_getfd(struct pv_vcpu *v)
+{
+	return anon_inode_getfd("procvisor-vcpu", &pv_vcpu_fops, v, O_RDWR | O_CLOEXEC);
+}
+
+long pv_vcpu_create(struct pv_vm *vm)
+{
+	struct pv_vcpu *v = pv_vcpu_new(vm);
+	int fd;
+
+	if (IS_ERR(v))
+		return PTR_ERR(v);
+	fd = pv_vcpu_getfd(v);
+	if (fd < 0)
+		pv_vcpu_free(v);
+	return fd;
 }

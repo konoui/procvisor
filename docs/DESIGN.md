@@ -109,7 +109,9 @@ Dune の sandbox は syscall ごとに引数を検査するが、`ioctl` や一�
 
 | 対象 | 扱い | 理由 |
 |---|---|---|
-| fork / clone / execve、シグナルハンドラの登録 | ENOSYS (`SIG_IGN` / `SIG_DFL` は可) | 対象のコードが VM の外で動く |
+| スレッド (`CLONE_VM`)、シグナルハンドラの登録 | ENOSYS (`SIG_IGN` / `SIG_DFL` は可) | 対象のコードが VM の外で動く |
+| fork / exec | 中継し、子も VM に入れる (次の節) | 同上 |
+| 他プロセスへの `process_vm_readv/writev` | EPERM | VM に入る前の `pv-run` を書き換えられる |
 | `/proc/<pid>/mem` を開く | EACCES (開いた実体で判定。リンク、dirfd、bind mount でも検出) | ページの権限を無視して書ける |
 | `ptrace`、`io_uring` | ENOSYS | 同上、または open を検査できない |
 | procvisor の ioctl、vCPU fd の操作 | ENOTTY / EBADF | 自前の VM を作られる、vCPU を失う |
@@ -119,9 +121,28 @@ Dune の sandbox は syscall ごとに引数を検査するが、`ioctl` や一�
 制約:
 - `mseal` が必要 (Linux 6.10 以降)。root 権限が必要 (`/dev/procvisor`、`/proc/self/exe` の設定)。
 - スタックは自動で伸びないので、最初から `RLIMIT_STACK` (上限 64 MiB) の大きさで確保する。
-- スクリプト (`#!`) は未対応。
+- `pv-run` に直接スクリプト (`#!`) は渡せない (VM 内からの exec なら動く)。
 - guest が落ちたときは、ネイティブと同じシグナルでプロセスを終え、理由を dmesg に出す。
 - スレッド対応 (M6) では、sigaction の検査と open 後の検査が別スレッドと競合するので見直す。
+
+### fork と exec (kmod/pv_proc.c)
+
+VM 内のプログラムが起動したプロセスも、必ず VM 内で動く。どちらもカーネル側で強制し、プログラムからは迂回できない。
+
+- **fork:** 親が fork を中継する直前に、レジスタ、FPU、XoM の範囲を控える。子は中継ループの中で生まれ、
+  最初の `PV_IOC_RESUME` で mm が違うことから子と分かる。そこで自分の mm 用の VM と vCPU を作る。
+  どの控えかは中継ループの r12 (ホスト側のレジスタ) で渡すので、guest からは変えられない。
+- **exec:** モジュールが binfmt ハンドラを登録し、VM 内のプロセスの exec だけ `pv-run --exec` に差し替える。
+  スクリプトのインタプリタと同じ仕組みで、PID は変わらず、`#!` も動く。XoM の設定は引き継ぐ。
+
+制約:
+- `vfork` / `posix_spawn` はメモリを共有せず、コピーで代用する (親は待つ)。exec の失敗は、
+  `posix_spawn` の戻り値ではなく終了コード 127 で分かる。
+- `--shuffle` は exec 先に引き継がない。setuid は効かない。32 ビットのプログラムは EACCES。
+- root でなくなったプロセスは exec できない (`/dev/procvisor` を開けない)。
+- シグナルハンドラがないので、`dash` の `&` と `wait` は止まる。`bash` は動く。
+
+時間 (nested 上の参考値): fork 0.2 ms → 3.4 ms、fork + exec 0.5 ms → 5.7 ms。
 
 ### XoM (`pv-run --xom=off|log|enforce`、既定は off)
 
@@ -198,7 +219,9 @@ XoM の効果を示すには、メモリ上のコードがファイルと違う�
 | M5 | XoM。guest の読み出しは EPT、syscall 経由はホスト側の `PROT_NONE` で防ぐ | コード読み出しで違反を検出、通常実行は継続 (済、`tests/xom.sh`。`libcrypto` の扱いは未決) |
 | M5.1 | vDSO と中継ループのページを guest で実行できなくする | 両方を実行するテストが `enforce` で止まる (済、`tests/xom.sh`) |
 | M5.2 | 関数単位の並べ替え (`--shuffle`) と攻撃の実演 | 片方だけでは破られ、両方で止まる (済、`tests/demo.sh`) |
-| M6 | fork / exec の継承、スレッド、シグナル | 子プロセスと exec 後も VM 内で動く |
+| M6.1 | fork / exec の継承 | シェル、gcc、make などがネイティブと同じ結果で、子も VM 内で動く (済、`tests/proc.sh`) |
+| M6.2 | シグナルハンドラ | ハンドラが VM 内で動き、`dash` の `wait` と `xargs` がネイティブと同じになる |
+| M6.3 | スレッド | open と sigaction の検査の競合をなくし、pthread を使うプログラムが動く |
 | M7 | 評価 | nested 上なので性能は参考値 |
 
 ## ksm から引き継ぐ教訓 (最初から守る)

@@ -146,12 +146,9 @@ static void test_mappings(void)
 static void test_escape(void)
 {
 	struct sigaction sa = { .sa_handler = on_signal };
-	char *argv[] = { "true", NULL };
 	pthread_t t;
 	int r;
 
-	REFUSED("fork", fork(), ENOSYS);
-	REFUSED("execve", execve("/bin/true", argv, NULL), ENOSYS);
 	r = pthread_create(&t, NULL, thread, NULL);
 	CHECK("pthread_create", r != 0, "failed with %s", strerrorname_np(r));
 	REFUSED("signal-handler", sigaction(SIGUSR1, &sa, NULL), ENOSYS);

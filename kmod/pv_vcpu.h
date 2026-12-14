@@ -26,6 +26,9 @@ enum pv_pending {
 	PV_PENDING_OPEN,	/* check the new file */
 	PV_PENDING_CLOSE_RANGE,	/* then close the part above our fd */
 	PV_PENDING_MAP,		/* note which memory is execute-only now */
+	PV_PENDING_FORK,	/* forget the child's state if there is no child */
+	PV_PENDING_CHILD_DUP,	/* in a new child: close the temporary fd */
+	PV_PENDING_CHILD_CLOSE,	/* ... and return 0 from fork */
 };
 
 struct pv_vcpu {
@@ -60,7 +63,26 @@ struct pv_vcpu {
 	int fd;				/* this vCPU's fd in the process */
 	enum pv_pending pending;	/* what to do with the result of the system call */
 	unsigned int close_hi, close_flags;
+
+	/* pv_proc.c: children that have not yet asked for their state. */
+	spinlock_t fork_lock;
+	struct list_head forks;
+	unsigned int nr_forks;
+	u64 fork_id;			/* of the latest one */
+	int tmp_fd;			/* in a new child */
 };
+
+struct pv_vcpu *pv_vcpu_new(struct pv_vm *vm);	/* ERR_PTR */
+int pv_vcpu_getfd(struct pv_vcpu *v);		/* consumes @v only on success */
+void pv_vcpu_free(struct pv_vcpu *v);
+
+/* pv_proc.c */
+struct pv_call;
+bool pv_relay_fork(struct pv_vcpu *v, struct pv_call *call);
+void pv_fork_failed(struct pv_vcpu *v);
+void pv_fork_drop_all(struct pv_vcpu *v);
+/* In the child, on the parent's vCPU. Like pv_relay_begin(), or an error. */
+int pv_fork_child(struct pv_vcpu *parent, u64 id, struct pv_call *call);
 
 /*
  * pv_relay.c. The guest made the system call in v->gpr. True: user space has

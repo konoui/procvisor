@@ -9,6 +9,7 @@
  * only write where the program itself may, wherever in the arguments the
  * pointer is. What is left to decide:
  *  - what would run the program's code outside the VM is refused (ENOSYS);
+ *    processes are continued in a VM of their own, see pv_proc.c;
  *  - what writes to memory regardless of permissions is refused, as that
  *    includes the loop's code;
  *  - what acts on the host thread instead of the guest is emulated.
@@ -186,14 +187,17 @@ bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call)
 		return pv_relay_done(v, -ENOSYS);
 
 	switch (nr) {
-	/* Code that would run outside the VM. */
 	case __NR_clone:
-	case __NR_clone3:
 	case __NR_fork:
 	case __NR_vfork:
+		return pv_relay_fork(v, call);
 	case __NR_execve:
 	case __NR_execveat:
-	case __NR_rt_sigreturn:
+		WRITE_ONCE(v->vm->exec_bprm, NULL);	/* see pv_load_binary() */
+		break;
+
+	case __NR_clone3:		/* glibc falls back to clone */
+	case __NR_rt_sigreturn:		/* no handlers, so nothing to return from */
 	/* Write without regard for page permissions, or open files unseen. */
 	case __NR_ptrace:
 	case __NR_io_uring_setup:
@@ -231,6 +235,16 @@ bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call)
 		if ((nr == __NR_mmap || nr == __NR_mprotect) && pv_wants_xo(v, v->gpr.rdx))
 			call->arg[2] = PROT_NONE;
 		return true;
+
+	/*
+	 * Another process may be pv-run, not yet in its VM: its memory is off
+	 * limits.
+	 */
+	case __NR_process_vm_readv:
+	case __NR_process_vm_writev:
+		if ((pid_t)a != task_tgid_vnr(current))
+			return pv_relay_done(v, -EPERM);
+		break;
 
 	case __NR_shmat:
 		/* Not tracked: would be readable code, or lie over execute-only memory. */
@@ -283,7 +297,17 @@ bool pv_relay_end(struct pv_vcpu *v, long result, struct pv_call *call)
 	case PV_PENDING_CLOSE_RANGE:
 		if (!result)
 			return pv_relay_close_above(v, call);
-		fallthrough;
+		return pv_relay_done(v, result);
+	case PV_PENDING_FORK:
+		if (result < 0)
+			pv_fork_failed(v);
+		return pv_relay_done(v, result);
+	case PV_PENDING_CHILD_DUP:
+		*call = (struct pv_call) { .nr = __NR_close, .arg = { v->tmp_fd } };
+		v->pending = PV_PENDING_CHILD_CLOSE;
+		return true;
+	case PV_PENDING_CHILD_CLOSE:
+		return pv_relay_done(v, 0);
 	case PV_PENDING_MAP:
 		if (!IS_ERR_VALUE(result) && pv_relay_mapped(v, result))
 			result = -ENOMEM;

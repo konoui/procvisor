@@ -8,6 +8,7 @@
 #include <linux/uaccess.h>
 
 #include "pv.h"
+#include "pv_vm.h"
 
 static long pv_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
@@ -81,12 +82,14 @@ static int __init pv_init(void)
 		return ret;
 	}
 
+	pv_proc_init();
 	pr_info(PV_NAME ": loaded\n");
 	return 0;
 }
 
 static void __exit pv_exit(void)
 {
+	pv_proc_exit();
 	misc_deregister(&pv_misc);
 	pv_xom_exit();
 	pv_vmx_exit();

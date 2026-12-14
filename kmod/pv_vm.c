@@ -407,6 +407,7 @@ static void pv_vm_free(struct pv_vm *vm)
 {
 	int i;
 
+	pv_vm_unmanage(vm);
 	if (vm->mn_registered)		/* waits for running callbacks; calls ->release */
 		mmu_notifier_unregister(&vm->mn, vm->mm);
 	/* No CPU may keep translations into pages we are about to free. */
@@ -512,22 +513,23 @@ static const struct file_operations pv_vm_fops = {
 	.llseek = noop_llseek,
 };
 
-long pv_vm_create(void)
+struct pv_vm *pv_vm_new(void)
 {
 	struct pv_vm *vm;
-	int ret, fd;
+	int ret;
 
 	if (boot_cpu_data.x86_phys_bits < PV_MIN_PHYS_BITS || !boot_cpu_has(X86_FEATURE_GBPAGES))
-		return -EOPNOTSUPP;
+		return ERR_PTR(-EOPNOTSUPP);
 	ret = pv_vmx_get();		/* put by pv_vm_free() */
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 	vm = kzalloc(sizeof(*vm), GFP_KERNEL_ACCOUNT);
 	if (!vm) {
 		pv_vmx_put();
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 	}
 	refcount_set(&vm->refs, 1);
+	INIT_LIST_HEAD(&vm->node);
 	spin_lock_init(&vm->mmu_lock);
 	mt_init(&vm->xo);
 	vm->mm = current->mm;
@@ -547,14 +549,21 @@ long pv_vm_create(void)
 	if (ret)
 		goto fail;
 	vm->mn_registered = true;
-
-	fd = anon_inode_getfd("procvisor-vm", &pv_vm_fops, vm, O_RDWR | O_CLOEXEC);
-	if (fd < 0) {
-		ret = fd;
-		goto fail;
-	}
-	return fd;
+	return vm;
 fail:
 	pv_vm_put(vm);
-	return ret;
+	return ERR_PTR(ret);
+}
+
+long pv_vm_create(void)
+{
+	struct pv_vm *vm = pv_vm_new();
+	int fd;
+
+	if (IS_ERR(vm))
+		return PTR_ERR(vm);
+	fd = anon_inode_getfd("procvisor-vm", &pv_vm_fops, vm, O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		pv_vm_put(vm);
+	return fd;
 }

@@ -126,7 +126,7 @@ static int open_program(const char *name, char **envp)
 }
 
 /* Process name and command line without pv-run. /proc/self/exe: rt_loop. */
-static void set_identity(int fd, const char *arg0)
+static void set_identity(int fd, const char *arg0, int name)
 {
 	char link[] = "/proc/self/fd/\0\0\0\0\0\0\0\0\0\0\0";
 	static char path[4096];
@@ -144,7 +144,7 @@ static void set_identity(int fd, const char *arg0)
 	for (i = 0; i < len; i++)
 		if (path[i] == '/')
 			base = path + i + 1;
-	if (len > 0)
+	if (len > 0 && name)
 		SYS(prctl, PR_SET_NAME, base);
 	SYS(prctl, PR_SET_MM, PR_SET_MM_ARG_START, arg0);
 }
@@ -155,7 +155,7 @@ static void set_identity(int fd, const char *arg0)
  * VM_GROWSDOWN areas), so it has its full size from the start.
  */
 static u64 build_stack(int argc, char **argv, char **envp, const u64 *auxv,
-		       const struct rt_image *img)
+		       const struct rt_image *img, u64 execfn)
 {
 	struct rlimit rl = { 8UL << 20, 0 };
 	size_t size, bytes = 0, words;
@@ -213,7 +213,7 @@ static u64 build_stack(int argc, char **argv, char **envp, const u64 *auxv,
 		case AT_PHNUM:	v = img->phnum; break;
 		case AT_ENTRY:	v = img->entry; break;
 		case AT_BASE:	v = img->base; break;
-		case AT_EXECFN:	v = sp[1]; break;	/* argv[0] */
+		case AT_EXECFN:	v = execfn ? execfn : v; break;
 		}
 		sp[n++] = auxv[i];
 		sp[n++] = v;
@@ -232,7 +232,9 @@ static int create_vcpu(const struct pv_start *start, const struct rt_image *img)
 	dev = SYS(openat, AT_FDCWD, "/dev/procvisor", O_RDWR | O_CLOEXEC);
 	if (dev < 0)
 		rt_die("cannot open /dev/procvisor", NULL, dev);
-	vm = SYS(ioctl, dev, PV_IOC_CREATE_VM);
+	do	/* a signal, e.g. stop and continue, interrupts it */
+		vm = SYS(ioctl, dev, PV_IOC_CREATE_VM);
+	while (vm == -EINTR);
 	if (vm < 0)
 		rt_die("cannot create a VM (pvctl on?)", NULL, vm);
 	r = SYS(ioctl, vm, PV_IOC_XOM_MODE, rt_xom);
@@ -282,6 +284,7 @@ __attribute__((noreturn)) void rt_main(u64 *sp)
 	int argc = sp[0];
 	char **argv = (char **)(sp + 1), **envp = argv + argc + 1;
 	u64 *auxv = (u64 *)envp;
+	const char *path = NULL;
 	int fd;
 
 	_Static_assert(PV_IOC_RESUME == 0xb733 && PR_SET_MM == 35 && PR_SET_MM_EXE_FILE == 13,
@@ -295,6 +298,13 @@ __attribute__((noreturn)) void rt_main(u64 *sp)
 			rt_xom = PV_XOM_ENFORCE;
 		else if (streq(argv[1], "--shuffle"))
 			rt_shuffle = 1;
+		else if (streq(argv[1], "--exec") && argc > 2) {
+			/* From pv_load_binary(): the path, then argv[0]. */
+			path = argv[2];
+			argc -= 2;
+			argv += 2;
+			break;
+		}
 		else
 			rt_die("unknown option", argv[1], 0);
 		argc--;
@@ -306,10 +316,18 @@ __attribute__((noreturn)) void rt_main(u64 *sp)
 	}
 	while (*auxv++)
 		;
-	fd = open_program(argv[1], envp);
-	set_identity(fd, argv[1]);
-	rt_load(argv[1], fd, &img);
-	start.regs.rsp = build_stack(argc - 1, argv + 1, envp, auxv, &img);
+	if (path) {
+		/* The kernel has set the name and AT_EXECFN already. */
+		fd = SYS(openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			rt_die("cannot open", path, fd);
+	} else {
+		fd = open_program(argv[1], envp);
+	}
+	set_identity(fd, argv[1], !path);
+	rt_load(path ? path : argv[1], fd, &img);
+	start.regs.rsp = build_stack(argc - 1, argv + 1, envp, auxv, &img,
+				     path ? 0 : (u64)argv[1]);
 	start.regs.rip = img.start;
 	start.regs.rflags = 0x202;
 
