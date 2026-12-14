@@ -17,7 +17,10 @@
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/err.h>
 #include <linux/magic.h>
+#include <linux/mman.h>
+#include <uapi/linux/shm.h>
 #include <linux/mm.h>
 #include <linux/prctl.h>
 #include <linux/sched.h>
@@ -92,6 +95,40 @@ static long pv_relay_check_open(long fd)
 		return fd;
 	close_fd(fd);
 	return -EACCES;
+}
+
+/*
+ * Execute-only memory: what the guest wants executable but not writable is
+ * PROT_NONE in the process's own page tables. The kernel, acting for the
+ * guest, then gets EFAULT for it like for any other unmapped address.
+ */
+static bool pv_wants_xo(struct pv_vcpu *v, u64 prot)
+{
+	return v->vm->xom && (prot & PROT_EXEC) && !(prot & PROT_WRITE);
+}
+
+/* A mapping call succeeded; its arguments are still in v->gpr. */
+static int pv_relay_mapped(struct pv_vcpu *v, u64 result)
+{
+	u64 addr = v->gpr.rdi, len = v->gpr.rsi, new_len = v->gpr.rdx;
+	bool xo;
+	int ret;
+
+	switch ((u32)v->gpr.rax) {
+	case __NR_mmap:
+		return pv_vm_set_xo(v->vm, result, len, pv_wants_xo(v, v->gpr.rdx));
+	case __NR_mprotect:
+		return pv_vm_set_xo(v->vm, addr, len, pv_wants_xo(v, v->gpr.rdx));
+	case __NR_munmap:
+		return pv_vm_set_xo(v->vm, addr, len, false);
+	case __NR_mremap:
+		xo = pv_vm_is_xo(v->vm, addr);
+		ret = 0;
+		if (!(v->gpr.r10 & MREMAP_DONTUNMAP))
+			ret = pv_vm_set_xo(v->vm, addr, len, false);
+		return ret ?: pv_vm_set_xo(v->vm, result, new_len, xo);
+	}
+	return 0;
 }
 
 static bool pv_relay_done(struct pv_vcpu *v, long ret)
@@ -181,6 +218,26 @@ bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call)
 		if (a == PR_SET_SYSCALL_USER_DISPATCH || a == PR_SET_MM)
 			return pv_relay_done(v, -EINVAL);
 		break;
+	case __NR_mmap:
+	case __NR_mprotect:
+	case __NR_munmap:
+	case __NR_mremap:
+		if (!v->vm->xom)
+			break;
+		/* Since 6.17 one call can move several mappings, code and data. */
+		if (nr == __NR_mremap && !pv_vm_xo_uniform(v->vm, v->gpr.rdi, v->gpr.rsi))
+			return pv_relay_done(v, -EFAULT);
+		pv_relay_pass(v, call, PV_PENDING_MAP);
+		if ((nr == __NR_mmap || nr == __NR_mprotect) && pv_wants_xo(v, v->gpr.rdx))
+			call->arg[2] = PROT_NONE;
+		return true;
+
+	case __NR_shmat:
+		/* Not tracked: would be readable code, or lie over execute-only memory. */
+		if (v->vm->xom && (v->gpr.rdx & (SHM_EXEC | SHM_REMAP)))
+			return pv_relay_done(v, -EINVAL);
+		break;
+
 	case __NR_rt_sigaction:
 		ret = pv_relay_check_sigaction(b);
 		if (ret)
@@ -227,6 +284,10 @@ bool pv_relay_end(struct pv_vcpu *v, long result, struct pv_call *call)
 		if (!result)
 			return pv_relay_close_above(v, call);
 		fallthrough;
+	case PV_PENDING_MAP:
+		if (!IS_ERR_VALUE(result) && pv_relay_mapped(v, result))
+			result = -ENOMEM;
+		return pv_relay_done(v, result);
 	default:
 		return pv_relay_done(v, result);
 	}

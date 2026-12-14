@@ -7,6 +7,7 @@
 #define PV_VM_H
 
 #include <linux/cpumask.h>
+#include <linux/maple_tree.h>
 #include <linux/mmu_notifier.h>
 #include <linux/refcount.h>
 #include <linux/spinlock.h>
@@ -38,6 +39,9 @@ struct pv_vm {
 	struct pv_ept ept;		/* leaves: under mmu_lock */
 	cpumask_var_t ept_used;		/* CPUs that may cache translations of this EPTP */
 
+	enum pv_xom_mode xom;
+	struct maple_tree xo;		/* VA ranges that are execute-only for the guest */
+
 	spinlock_t mmu_lock;		/* everything below */
 	struct mmu_notifier mn;
 	bool mn_registered;
@@ -51,7 +55,25 @@ struct pv_vm {
 void pv_vm_get(struct pv_vm *vm);
 void pv_vm_put(struct pv_vm *vm);	/* may sleep */
 bool pv_vm_gpa_to_va(struct pv_vm *vm, u64 gpa, u64 *va);
-int pv_vm_fault(struct pv_vm *vm, u64 gpa, u64 va, bool write, bool fetch, bool *flush);
+
+enum pv_access {
+	PV_ACC_READ,
+	PV_ACC_WRITE,
+	PV_ACC_FETCH,
+	PV_ACC_READ_CODE,	/* make execute-only memory readable, too */
+};
+/* -EACCES: data access to execute-only memory. */
+int pv_vm_fault(struct pv_vm *vm, u64 gpa, u64 va, enum pv_access acc, bool *flush);
+/* Forget the leaf at @gpa; the guest refaults. */
+void pv_vm_drop_page(struct pv_vm *vm, u64 gpa);
+/* Is the range (no longer) execute-only? Its host mapping has just changed. */
+int pv_vm_set_xo(struct pv_vm *vm, u64 start, u64 len, bool xo);
+/* All of the range is execute-only, or none of it. */
+bool pv_vm_xo_uniform(struct pv_vm *vm, u64 start, u64 len);
+static inline bool pv_vm_is_xo(struct pv_vm *vm, u64 va)
+{
+	return vm->xom && mtree_load(&vm->xo, va);
+}
 
 /* pv_vcpu.c */
 long pv_vcpu_create(struct pv_vm *vm);

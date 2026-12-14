@@ -64,6 +64,7 @@ enum pv_exit {
 	PV_EXIT_INTR,		/* a signal is pending (delivered on return); RUN again */
 	PV_EXIT_UNHANDLED,	/* other VM exit (privileged instruction ...): exit_reason, qual */
 	PV_EXIT_FAILED_ENTRY,	/* VM entry failed on guest state: exit_reason, qual */
+	PV_EXIT_CODE_READ,	/* data access to execute-only memory: addr */
 };
 
 struct pv_run {
@@ -106,6 +107,37 @@ struct pv_vcpu_stats {
 	__u64 migrations;
 };
 
+/*
+ * Execute-only memory. While the mode is not OFF, what the guest maps as
+ * executable and not writable is PROT_NONE for the host (so the kernel cannot
+ * read it either on the guest's behalf) and execute-only in the EPT.
+ */
+enum pv_xom_mode {
+	PV_XOM_OFF,
+	PV_XOM_LOG,		/* let single reads through and count them */
+	PV_XOM_ENFORCE,		/* a data access ends the program */
+};
+
+/* Already mapped code, PROT_NONE by now; page-aligned. */
+struct pv_range {
+	__u64 start;
+	__u64 len;
+};
+
+/* Data accesses to execute-only memory, counted per instruction and address. */
+struct pv_xom_rec {
+	__u64 rip, addr;	/* offsets in the files, or addresses if there is none */
+	__u64 count;
+	char rip_file[32], addr_file[32], comm[16];
+};
+
+struct pv_xom_log {
+	__u64 recs;		/* in: array of max records */
+	__u32 max;
+	__u32 nr;		/* out */
+	__u64 lost;		/* out: accesses not recorded, the table was full */
+};
+
 struct pv_vm_stats {
 	__u64 ept_faults;	/* leaves installed */
 	__u64 pfnmap_faults;	/* ... of them VM_PFNMAP (vvar) */
@@ -123,10 +155,13 @@ struct pv_vm_stats {
 #define PV_IOC_STATUS		_IOR(PV_IOC_MAGIC, 0x03, struct pv_status)
 #define PV_IOC_TEST_RUN		_IOWR(PV_IOC_MAGIC, 0x10, struct pv_test_run)
 #define PV_IOC_CREATE_VM	_IO(PV_IOC_MAGIC, 0x20)		/* returns a VM fd */
+#define PV_IOC_XOM_LOG		_IOWR(PV_IOC_MAGIC, 0x11, struct pv_xom_log)	/* read and clear */
 /* on a VM fd */
 #define PV_IOC_CREATE_VCPU	_IO(PV_IOC_MAGIC, 0x21)		/* returns a vCPU fd */
 #define PV_IOC_FLUSH		_IO(PV_IOC_MAGIC, 0x22)		/* drop all guest mappings (debug) */
 #define PV_IOC_VM_STATS		_IOR(PV_IOC_MAGIC, 0x23, struct pv_vm_stats)
+#define PV_IOC_XOM_MODE		_IO(PV_IOC_MAGIC, 0x24)		/* arg: enum pv_xom_mode */
+#define PV_IOC_XOM_ADD		_IOW(PV_IOC_MAGIC, 0x25, struct pv_range)
 /* on a vCPU fd */
 #define PV_IOC_RUN		_IOWR(PV_IOC_MAGIC, 0x30, struct pv_run)
 #define PV_IOC_VCPU_STATS	_IOR(PV_IOC_MAGIC, 0x31, struct pv_vcpu_stats)

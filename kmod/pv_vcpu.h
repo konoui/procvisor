@@ -16,13 +16,16 @@
 #define PV_HAS_FS	BIT(3)
 #define PV_HAS_GS	BIT(4)
 #define PV_HAS_HOST_FS	BIT(5)
-#define PV_DIRTY_ALL	(PV_HAS_RIP | PV_HAS_RSP | PV_HAS_RFLAGS | PV_HAS_FS | PV_HAS_GS | PV_HAS_HOST_FS)
+#define PV_HAS_CTL	BIT(6)
+#define PV_DIRTY_ALL	(PV_HAS_RIP | PV_HAS_RSP | PV_HAS_RFLAGS | PV_HAS_FS | PV_HAS_GS | PV_HAS_HOST_FS | \
+			 PV_HAS_CTL)
 
 enum pv_pending {
 	PV_PENDING_NONE,	/* no system call under way */
 	PV_PENDING_RESULT,	/* just hand it to the guest */
 	PV_PENDING_OPEN,	/* check the new file */
 	PV_PENDING_CLOSE_RANGE,	/* then close the part above our fd */
+	PV_PENDING_MAP,		/* note which memory is execute-only now */
 };
 
 struct pv_vcpu {
@@ -45,6 +48,12 @@ struct pv_vcpu {
 	unsigned int dirty;
 
 	struct pv_vcpu_stats stats;
+
+	/* PV_XOM_LOG: code pages readable for one instruction. */
+	u32 cpu_ctl;			/* CPU_BASED_VM_EXEC_CONTROL without MTF */
+	bool has_mtf;
+	unsigned int nr_open;
+	u64 open_gpa[4];
 
 	/* After PV_IOC_START, see pv_relay.c. */
 	bool managed;

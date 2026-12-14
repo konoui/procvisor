@@ -109,6 +109,10 @@ static int pv_vcpu_setup_vmcs(struct pv_vcpu *v)
 
 	err |= pv_vmwrite(PIN_BASED_VM_EXEC_CONTROL, pin);
 	err |= pv_vmwrite(CPU_BASED_VM_EXEC_CONTROL, cpu);
+	v->cpu_ctl = cpu;
+	if (!pv_adjust_ctl(true_ctls ? MSR_IA32_VMX_TRUE_PROCBASED_CTLS : MSR_IA32_VMX_PROCBASED_CTLS,
+			   CPU_BASED_MONITOR_TRAP_FLAG, 0, &cpu))
+		v->has_mtf = cpu & CPU_BASED_MONITOR_TRAP_FLAG;
 	err |= pv_vmwrite(SECONDARY_VM_EXEC_CONTROL, sec);
 	err |= pv_vmwrite(VM_EXIT_CONTROLS, exit);
 	err |= pv_vmwrite(VM_ENTRY_CONTROLS, entry);
@@ -221,6 +225,9 @@ static int pv_vcpu_sync_vmcs(struct pv_vcpu *v, int cpu, bool moved)
 	}
 	if (v->dirty & PV_HAS_HOST_FS)
 		err |= pv_vmwrite(HOST_FS_BASE, v->host_fs_base);
+	if (v->dirty & PV_HAS_CTL)
+		err |= pv_vmwrite(CPU_BASED_VM_EXEC_CONTROL, v->cpu_ctl |
+				  (v->nr_open ? CPU_BASED_MONITOR_TRAP_FLAG : 0));
 	if (v->dirty & PV_HAS_RIP)
 		err |= pv_vmwrite(GUEST_RIP, v->rip);
 	if (v->dirty & PV_HAS_RSP)
@@ -348,12 +355,41 @@ static void pv_vcpu_skip(struct pv_vcpu *v, unsigned int len)
 	v->dirty |= PV_HAS_RIP;
 }
 
+/* The host may not read execute-only memory: force is needed to look at it. */
+static bool pv_vcpu_at_syscall(struct pv_vcpu *v)
+{
+	u8 insn[2];
+
+	if (pv_vm_is_xo(v->vm, v->rip) || pv_vm_is_xo(v->vm, v->rip + 1)) {
+		if (access_process_vm(current, v->rip, insn, sizeof(insn), FOLL_FORCE) !=
+		    sizeof(insn))
+			return false;
+	} else if (copy_from_user(insn, (const void __user *)v->rip, sizeof(insn))) {
+		return false;
+	}
+	return insn[0] == 0x0f && insn[1] == 0x05;
+}
+
+/*
+ * PV_XOM_LOG: note the access, then make the page readable until the monitor
+ * trap flag reports that one instruction has completed.
+ */
+static int pv_vcpu_log_code_read(struct pv_vcpu *v, u64 gpa, u64 va)
+{
+	pv_xom_record(v->rip, va);
+	if (v->has_mtf && v->nr_open < ARRAY_SIZE(v->open_gpa)) {
+		v->open_gpa[v->nr_open++] = gpa;
+		v->dirty |= PV_HAS_CTL;
+	}
+	return pv_vm_fault(v->vm, gpa, va, PV_ACC_READ_CODE, &v->ept_flush);
+}
+
 /* Returns 1 to go back to user space (run filled in), 0 to continue, <0 on error. */
 static int pv_vcpu_handle_exit(struct pv_vcpu *v, struct pv_exit_info *ex, struct pv_run *run)
 {
 	u32 basic = ex->reason & 0xffff;
 	u64 va;
-	u8 insn[2];
+	enum pv_access acc;
 	int ret;
 
 	run->exit_reason = ex->reason;
@@ -375,9 +411,7 @@ static int pv_vcpu_handle_exit(struct pv_vcpu *v, struct pv_exit_info *ex, struc
 			return 0;
 		}
 		/* SYSCALL with EFER.SCE=0 is #UD at the instruction. */
-		if (vector == UD_VECTOR &&
-		    !copy_from_user(insn, (const void __user *)v->rip, sizeof(insn)) &&
-		    insn[0] == 0x0f && insn[1] == 0x05) {
+		if (vector == UD_VECTOR && pv_vcpu_at_syscall(v)) {
 			v->gpr.rcx = v->rip + 2;
 			v->gpr.r11 = v->rflags;
 			pv_vcpu_skip(v, 2);
@@ -414,13 +448,27 @@ static int pv_vcpu_handle_exit(struct pv_vcpu *v, struct pv_exit_info *ex, struc
 			return 1;
 		}
 		run->addr = va;
-		ret = pv_vm_fault(v->vm, ex->gpa, va, ex->qual & EPT_VIOLATION_ACC_WRITE,
-				  ex->qual & EPT_VIOLATION_ACC_INSTR, &v->ept_flush);
+		acc = ex->qual & EPT_VIOLATION_ACC_WRITE ? PV_ACC_WRITE :
+		      ex->qual & EPT_VIOLATION_ACC_INSTR ? PV_ACC_FETCH : PV_ACC_READ;
+		ret = pv_vm_fault(v->vm, ex->gpa, va, acc, &v->ept_flush);
+		if (ret == -EACCES) {
+			if (acc == PV_ACC_READ && v->vm->xom == PV_XOM_LOG)
+				return pv_vcpu_log_code_read(v, ex->gpa, va);
+			pv_xom_record(v->rip, va);
+			run->exit = PV_EXIT_CODE_READ;
+			return 1;
+		}
 		if (ret == -EFAULT) {
 			run->exit = PV_EXIT_MEMFAULT;
 			return 1;
 		}
 		return ret;
+
+	case EXIT_REASON_MONITOR_TRAP_FLAG:
+		while (v->nr_open)
+			pv_vm_drop_page(v->vm, v->open_gpa[--v->nr_open]);
+		v->dirty |= PV_HAS_CTL;
+		return 0;
 
 	default:
 		run->exit = PV_EXIT_UNHANDLED;

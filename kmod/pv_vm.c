@@ -243,17 +243,20 @@ static int pv_follow_pfnmap(struct mm_struct *mm, struct vm_area_struct *vma, u6
  * Sets *flush if the calling vCPU must INVEPT before it enters again. vCPUs of
  * one VM may fault at the same time, also on the same page.
  */
-int pv_vm_fault(struct pv_vm *vm, u64 gpa, u64 va, bool write, bool fetch, bool *flush)
+int pv_vm_fault(struct pv_vm *vm, u64 gpa, u64 va, enum pv_access acc, bool *flush)
 {
+	const bool write = acc == PV_ACC_WRITE, fetch = acc == PV_ACC_FETCH;
 	struct mm_struct *mm = vm->mm;
 	struct vm_area_struct *vma;
 	struct page *page = NULL;
 	unsigned long flags, seq;
-	bool writable = false, pfnmap;
+	bool writable = false, pfnmap, xo = pv_vm_is_xo(vm, va);
 	u64 *slot, perm, need, cur, pa, mt = PV_EPT_MT_WB;
 	long n = 1;
 	int ret = 0;
 
+	if (xo && !fetch && acc != PV_ACC_READ_CODE)
+		return -EACCES;
 	slot = pv_ept_prepare(&vm->ept, gpa);
 	if (IS_ERR(slot))
 		return PTR_ERR(slot);
@@ -268,14 +271,18 @@ int pv_vm_fault(struct pv_vm *vm, u64 gpa, u64 va, bool write, bool fetch, bool 
 		return -EFAULT;
 	}
 	flags = vma->vm_flags;
-	if ((write && !(flags & VM_WRITE)) || (fetch && !(flags & VM_EXEC)) ||
+	if (xo ? !(flags & VM_MAYEXEC) || (flags & (VM_IO | VM_PFNMAP)) :
+	    (write && !(flags & VM_WRITE)) || (fetch && !(flags & VM_EXEC)) ||
 	    (!write && !fetch && !(flags & VM_READ))) {
 		mmap_read_unlock(mm);
 		return -EFAULT;
 	}
 	pfnmap = flags & (VM_IO | VM_PFNMAP);
 	va &= PAGE_MASK;
-	if (pfnmap) {
+	if (xo) {
+		/* PROT_NONE for the host: only we get at the page, by force. */
+		n = get_user_pages(va, 1, FOLL_FORCE, &page);
+	} else if (pfnmap) {
 		ret = pv_follow_pfnmap(mm, vma, va, write, &pa, &writable);
 	} else if (write) {
 		n = get_user_pages(va, 1, FOLL_WRITE, &page);
@@ -304,6 +311,8 @@ int pv_vm_fault(struct pv_vm *vm, u64 gpa, u64 va, bool write, bool fetch, bool 
 	if (flags & VM_EXEC)
 		perm |= PV_EPT_X;
 	need = write ? PV_EPT_W : fetch ? PV_EPT_X : PV_EPT_R;
+	if (xo)
+		perm = acc == PV_ACC_READ_CODE ? PV_EPT_R | PV_EPT_X : PV_EPT_X;
 
 	spin_lock(&vm->mmu_lock);
 	if (vm->mm_dead || vm->mmu_seq != seq ||
@@ -338,6 +347,55 @@ int pv_vm_fault(struct pv_vm *vm, u64 gpa, u64 va, bool write, bool fetch, bool 
 	return 0;
 }
 
+void pv_vm_drop_page(struct pv_vm *vm, u64 gpa)
+{
+	gpa &= PAGE_MASK;
+	spin_lock(&vm->mmu_lock);
+	if (pv_ept_zap(&vm->ept, gpa, gpa + PAGE_SIZE))
+		pv_vm_flush_tlb(vm);
+	spin_unlock(&vm->mmu_lock);
+}
+
+bool pv_vm_xo_uniform(struct pv_vm *vm, u64 start, u64 len)
+{
+	MA_STATE(mas, &vm->xo, 0, 0);
+	const bool first = pv_vm_is_xo(vm, start);
+	unsigned long pos = start;
+	bool same = true;
+
+	if (len > TASK_SIZE_MAX || start > TASK_SIZE_MAX - len)
+		return false;
+	rcu_read_lock();
+	while (same && pos < start + len) {
+		mas_set(&mas, pos);
+		same = !!mas_walk(&mas) == first;
+		if (mas.last == ULONG_MAX)
+			break;
+		pos = mas.last + 1;
+	}
+	rcu_read_unlock();
+	return same;
+}
+
+int pv_vm_set_xo(struct pv_vm *vm, u64 start, u64 len, bool xo)
+{
+	u64 end = start + PAGE_ALIGN(len);
+	int ret;
+
+	if (!len || end <= start)
+		return 0;
+	ret = mtree_store_range(&vm->xo, start, end - 1, xo ? xa_mk_value(1) : NULL, GFP_KERNEL);
+	/*
+	 * The mmu_notifier need not have run: PROT_NONE to PROT_NONE is no
+	 * change for the host.
+	 */
+	spin_lock(&vm->mmu_lock);
+	if (pv_vm_zap_va(vm, start, end))
+		pv_vm_flush_tlb(vm);
+	spin_unlock(&vm->mmu_lock);
+	return ret;
+}
+
 /* ---- lifetime ------------------------------------------------------------ */
 
 static void pv_vm_free(struct pv_vm *vm)
@@ -353,6 +411,7 @@ static void pv_vm_free(struct pv_vm *vm)
 	for (i = 0; i < PV_GPT_PAGES; i++)
 		if (vm->gpt[i])
 			__free_page(vm->gpt[i]);
+	mtree_destroy(&vm->xo);
 	free_cpumask_var(vm->ept_used);
 	mmdrop(vm->mm);
 	kfree(vm);
@@ -381,10 +440,34 @@ static long pv_vm_flush(struct pv_vm *vm)
 	return 0;
 }
 
+/* Before the VM has vCPUs. */
+static long pv_vm_xom_mode(struct pv_vm *vm, unsigned long mode)
+{
+	if (current->mm != vm->mm)
+		return -EPERM;
+	if (mode > PV_XOM_ENFORCE)
+		return -EINVAL;
+	if (refcount_read(&vm->refs) != 1)
+		return -EBUSY;
+	vm->xom = mode;
+	return 0;
+}
+
+static long pv_vm_xom_add(struct pv_vm *vm, const struct pv_range *r)
+{
+	if (current->mm != vm->mm)
+		return -EPERM;
+	if (!r->len || !PAGE_ALIGNED(r->start | r->len) || r->start >= TASK_SIZE_MAX ||
+	    r->len > TASK_SIZE_MAX - r->start || !vm->xom)
+		return -EINVAL;
+	return pv_vm_set_xo(vm, r->start, r->len, true);
+}
+
 static long pv_vm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct pv_vm *vm = file->private_data;
 	struct pv_vm_stats st;
+	struct pv_range range;
 
 	switch (cmd) {
 	case PV_IOC_CREATE_VCPU:
@@ -393,6 +476,12 @@ static long pv_vm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return pv_vcpu_create(vm);
 	case PV_IOC_FLUSH:
 		return pv_vm_flush(vm);
+	case PV_IOC_XOM_MODE:
+		return pv_vm_xom_mode(vm, arg);
+	case PV_IOC_XOM_ADD:
+		if (copy_from_user(&range, (void __user *)arg, sizeof(range)))
+			return -EFAULT;
+		return pv_vm_xom_add(vm, &range);
 	case PV_IOC_VM_STATS:
 		spin_lock(&vm->mmu_lock);
 		st = vm->stats;
@@ -435,6 +524,7 @@ long pv_vm_create(void)
 	}
 	refcount_set(&vm->refs, 1);
 	spin_lock_init(&vm->mmu_lock);
+	mt_init(&vm->xo);
 	vm->mm = current->mm;
 	mmgrab(vm->mm);
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* pvctl: drive /dev/procvisor.  pvctl on|off|status|cycle N|expect ON ONLINE|testrun N */
+/* pvctl: drive /dev/procvisor.  pvctl on|off|status|cycle N|expect ON ONLINE|testrun N|xomlog */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -39,7 +39,7 @@ static void do_ioctl(unsigned long cmd, const char *name)
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
-		fprintf(stderr, "usage: pvctl on|off|status|cycle N|expect ON ONLINE|testrun N\n");
+		fprintf(stderr, "usage: pvctl on|off|status|cycle N|expect ON ONLINE|testrun N|xomlog\n");
 		return 2;
 	}
 
@@ -105,6 +105,23 @@ int main(int argc, char **argv)
 		       tr.pings ? (double)tr.elapsed_ns / tr.pings : 0.0);
 		if (tr.result || tr.pings != tr.count || tr.guest_rbx != tr.count)
 			return 1;
+	} else if (!strcmp(argv[1], "xomlog")) {
+		struct pv_xom_rec *r;
+		struct pv_xom_log log = { .max = 1 << 15 };
+		unsigned int i;
+
+		r = calloc(log.max, sizeof(*r));
+		log.recs = (unsigned long)r;
+		if (!r || ioctl(dev, PV_IOC_XOM_LOG, &log)) {
+			perror("PV_IOC_XOM_LOG");
+			return 1;
+		}
+		for (i = 0; i < log.nr; i++)
+			printf("%s %llu %s+0x%llx reads %s+0x%llx\n", r[i].comm, r[i].count,
+			       r[i].rip_file[0] ? r[i].rip_file : "anon", r[i].rip,
+			       r[i].addr_file[0] ? r[i].addr_file : "anon", r[i].addr);
+		if (log.lost)
+			printf("lost %llu\n", log.lost);
 	} else {
 		fprintf(stderr, "bad command\n");
 		return 2;

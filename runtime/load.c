@@ -19,7 +19,8 @@ static long map(u64 addr, u64 len, int prot, int flags, int fd, u64 off)
 	return SYS(mmap, addr, len, prot, flags, fd, off);
 }
 
-static void map_segment(const char *path, int fd, const Elf64_Phdr *p, u64 bias)
+static void map_segment(const char *path, int fd, const Elf64_Phdr *p, u64 bias,
+			struct rt_image *img)
 {
 	u64 va = bias + p->p_vaddr, start = PG_DOWN(va), file_end = va + p->p_filesz;
 	u64 end = PG_UP(va + p->p_memsz), map_end = PG_UP(file_end);
@@ -27,6 +28,12 @@ static void map_segment(const char *path, int fd, const Elf64_Phdr *p, u64 bias)
 		   (p->p_flags & PF_X ? PROT_EXEC : 0);
 	long r;
 
+	if (rt_xom && (prot & PROT_EXEC) && !(prot & PROT_WRITE)) {
+		if (img->nr_code == sizeof(img->code) / sizeof(img->code[0]))
+			rt_die("too many code segments:", path, 0);
+		img->code[img->nr_code++] = (struct pv_range){ start, end - start };
+		prot = PROT_NONE;	/* the module makes it executable */
+	}
 	if (p->p_filesz) {
 		r = map(start, map_end - start, prot, MAP_PRIVATE | MAP_FIXED, fd,
 			PG_DOWN(p->p_offset));
@@ -47,7 +54,7 @@ static void map_segment(const char *path, int fd, const Elf64_Phdr *p, u64 bias)
 	}
 }
 
-static void load_one(const char *path, int fd, struct elf *e)
+static void load_one(const char *path, int fd, struct elf *e, struct rt_image *img)
 {
 	static Elf64_Phdr ph[MAX_PHDRS];
 	u64 lo = ~0ULL, hi = 0, align = PG, size;
@@ -114,7 +121,7 @@ static void load_one(const char *path, int fd, struct elf *e)
 	for (i = 0; i < eh.e_phnum; i++) {
 		if (ph[i].p_type != PT_LOAD || !ph[i].p_memsz)
 			continue;
-		map_segment(path, fd, &ph[i], e->bias);
+		map_segment(path, fd, &ph[i], e->bias, img);
 		if (eh.e_phoff >= ph[i].p_offset && eh.e_phoff - ph[i].p_offset < ph[i].p_filesz)
 			e->phdr = e->bias + ph[i].p_vaddr + (eh.e_phoff - ph[i].p_offset);
 	}
@@ -126,7 +133,8 @@ void rt_load(const char *path, int fd, struct rt_image *img)
 {
 	static struct elf prog, interp;
 
-	load_one(path, fd, &prog);
+	img->nr_code = 0;
+	load_one(path, fd, &prog, img);
 	img->entry = img->start = prog.entry;
 	img->phdr = prog.phdr;
 	img->phnum = prog.phnum;
@@ -136,7 +144,7 @@ void rt_load(const char *path, int fd, struct rt_image *img)
 
 		if (ifd < 0)
 			rt_die("cannot open the interpreter", prog.interp, ifd);
-		load_one(prog.interp, ifd, &interp);
+		load_one(prog.interp, ifd, &interp, img);
 		SYS(close, ifd);
 		img->base = interp.bias;
 		img->start = interp.entry;

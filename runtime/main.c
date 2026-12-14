@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* pv-run PROGRAM [ARG...]: see rt.h. */
+/* pv-run [--xom=off|log|enforce] PROGRAM [ARG...]: see rt.h. */
 #include <linux/auxvec.h>
 #include <linux/fcntl.h>
 #include <linux/mman.h>
@@ -20,6 +20,8 @@
 /* pv-run's own stack; the kernel's initial one is left to the program. */
 __attribute__((aligned(4096))) char rt_stack[16 * 4096];
 __asm__(".globl rt_stack_top\n.set rt_stack_top, rt_stack + 65536\n");
+
+int rt_xom = PV_XOM_OFF;
 
 /* ---- helpers ------------------------------------------------------------------ */
 
@@ -70,6 +72,13 @@ void rt_die(const char *what, const char *arg, long err)
 	rt_print("\n");
 	SYS(exit_group, err == -ENOENT ? 127 : 126);
 	__builtin_trap();
+}
+
+static int streq(const char *a, const char *b)
+{
+	while (*a && *a == *b)
+		a++, b++;
+	return *a == *b;
 }
 
 /* ---- setup -------------------------------------------------------------------- */
@@ -210,10 +219,11 @@ static u64 build_stack(int argc, char **argv, char **envp, const u64 *auxv,
 	return (u64)sp;
 }
 
-static int create_vcpu(const struct pv_start *start)
+static int create_vcpu(const struct pv_start *start, const struct rt_image *img)
 {
 	struct pv_start st = *start;
 	long dev, vm, vcpu, r;
+	unsigned int i;
 
 	dev = SYS(openat, AT_FDCWD, "/dev/procvisor", O_RDWR | O_CLOEXEC);
 	if (dev < 0)
@@ -221,6 +231,11 @@ static int create_vcpu(const struct pv_start *start)
 	vm = SYS(ioctl, dev, PV_IOC_CREATE_VM);
 	if (vm < 0)
 		rt_die("cannot create a VM (pvctl on?)", NULL, vm);
+	r = SYS(ioctl, vm, PV_IOC_XOM_MODE, rt_xom);
+	for (i = 0; i < img->nr_code && !r; i++)
+		r = SYS(ioctl, vm, PV_IOC_XOM_ADD, &img->code[i]);
+	if (r)
+		rt_die("cannot set up execute-only memory", NULL, r);
 	vcpu = SYS(ioctl, vm, PV_IOC_CREATE_VCPU);
 	if (vcpu < 0)
 		rt_die("cannot create a vCPU", NULL, vcpu);
@@ -259,7 +274,7 @@ __attribute__((noreturn)) void rt_main(u64 *sp)
 {
 	static struct pv_start start;
 	struct rt_leave leave;
-	struct rt_image img;
+	static struct rt_image img;
 	int argc = sp[0];
 	char **argv = (char **)(sp + 1), **envp = argv + argc + 1;
 	u64 *auxv = (u64 *)envp;
@@ -267,8 +282,20 @@ __attribute__((noreturn)) void rt_main(u64 *sp)
 
 	_Static_assert(PV_IOC_RESUME == 0xb733 && PR_SET_MM == 35 && PR_SET_MM_EXE_FILE == 13,
 		       "constants in start.S");
+	while (argc > 1 && argv[1][0] == '-') {
+		if (streq(argv[1], "--xom=off"))
+			rt_xom = PV_XOM_OFF;
+		else if (streq(argv[1], "--xom=log"))
+			rt_xom = PV_XOM_LOG;
+		else if (streq(argv[1], "--xom=enforce"))
+			rt_xom = PV_XOM_ENFORCE;
+		else
+			rt_die("unknown option", argv[1], 0);
+		argc--;
+		argv++;
+	}
 	if (argc < 2) {
-		rt_print("usage: pv-run PROGRAM [ARG...]\n");
+		rt_print("usage: pv-run [--xom=off|log|enforce] PROGRAM [ARG...]\n");
 		SYS(exit_group, 2);
 	}
 	while (*auxv++)
@@ -280,7 +307,7 @@ __attribute__((noreturn)) void rt_main(u64 *sp)
 	start.regs.rip = img.start;
 	start.regs.rflags = 0x202;
 
-	leave.vcpu_fd = create_vcpu(&start);
+	leave.vcpu_fd = create_vcpu(&start, &img);
 	leave.loop = place_loop();
 	leave.start = (u64)rt_start;
 	leave.len = rt_end - rt_start;

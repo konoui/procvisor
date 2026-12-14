@@ -30,6 +30,8 @@ static long pv_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return 0;
 	case PV_IOC_CREATE_VM:
 		return pv_vm_create();
+	case PV_IOC_XOM_LOG:
+		return pv_xom_read_log((struct pv_xom_log __user *)arg);
 	case PV_IOC_TEST_RUN:
 		if (copy_from_user(&tr, (void __user *)arg, sizeof(tr)))
 			return -EFAULT;
@@ -66,8 +68,15 @@ static int __init pv_init(void)
 		return ret;
 	}
 
+	ret = pv_xom_init();
+	if (ret) {
+		pv_vmx_exit();
+		return ret;
+	}
+
 	ret = misc_register(&pv_misc);
 	if (ret) {
+		pv_xom_exit();
 		pv_vmx_exit();
 		return ret;
 	}
@@ -79,6 +88,7 @@ static int __init pv_init(void)
 static void __exit pv_exit(void)
 {
 	misc_deregister(&pv_misc);
+	pv_xom_exit();
 	pv_vmx_exit();
 	pr_info(PV_NAME ": unloaded\n");
 }

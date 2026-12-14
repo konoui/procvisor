@@ -60,7 +60,10 @@ struct rt_image {
 	u64 start;		/* where to begin: interpreter or program */
 	u64 phdr;
 	u64 phnum;
+	unsigned int nr_code;	/* with rt_xom: code segments, mapped PROT_NONE */
+	struct pv_range code[16];
 };
+extern int rt_xom;		/* enum pv_xom_mode */
 void rt_load(const char *path, int fd, struct rt_image *img);
 
 #endif /* RT_H */

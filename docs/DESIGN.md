@@ -123,6 +123,33 @@ Dune の sandbox は syscall ごとに引数を検査するが、`ioctl` や一�
 - guest が落ちたときは、ネイティブと同じシグナルでプロセスを終え、理由を dmesg に出す。
 - スレッド対応 (M6) では、sigaction の検査と open 後の検査が別スレッドと競合するので見直す。
 
+### XoM (`pv-run --xom=off|log|enforce`、既定は off)
+
+guest で「実行可能かつ書き込み不可」にした領域を、次の 2 つで読めなくする。
+
+| 読む側 | 防ぎ方 |
+|---|---|
+| guest の命令 | EPT を実行のみにする。読むと EPT violation で VM から出る |
+| syscall で代わりに読むカーネル (`write(fd, code, n)` など) | ホスト側のマッピングを `PROT_NONE` にする。普通に EFAULT になる |
+
+モジュールだけが `FOLL_FORCE` でページを取得して EPT に載せる。PKU は使わない。
+範囲は、起動時は `pv-run` が `PT_LOAD` から、以後は mmap / mprotect / munmap / mremap の中継時に更新する (`pv_vm.xo`)。
+
+- `enforce`: 読み出しで SIGSEGV。dmesg に `exit 8` と命令、アドレスを出す。
+- `log`: その 1 命令だけ読み取りを許可し (Monitor Trap Flag)、`pvctl xomlog` で一覧にする。書き込みは止める。
+
+計測 (Ubuntu 24.04、2026-12-14、約 50 種類のプログラム):
+
+- 自分のコードを読むのは `libcrypto.so.3` だけだった。手書きアセンブリが定数表を `.text` に置くため。
+  影響: sha1 / sha2 / sha3 / aes / chacha20 / camellia / rsa / ec / ed25519、Python の hashlib と ssl、ssh-keygen。
+- 観測した読み出し先は、`libcrypto` の実行可能 820 ページ中 47 ページ。使った機能の分だけなので下限。
+- 時間は `--xom=off` と比べて最大 3% ほどの増加 (nested 上の参考値)。
+
+守れないもの:
+- コードの中身は、同じファイルを open して読む、または読み取り専用で別に mmap すれば分かる。
+  XoM が意味を持つのは、メモリ上のコードがファイルと異なる (ロード時に並べ替える) 場合。
+- 書き込みと実行を両方許したマッピング (RWX) は対象外で、読める。
+
 ## マイルストーン
 
 | # | 内容 | 完了条件 |
@@ -135,7 +162,7 @@ Dune の sandbox は syscall ごとに引数を検査するが、`ioctl` や一�
 | M4.1 | 対象を guest ring 3 へ、execve / execveat の拒否 | 特権命令が #GP で止まる (済) |
 | M4.2 | `pv_vm` (mm ごと) と `pv_vcpu` (スレッドごと) の分離 | M3 / M4 のテストと、複数 vCPU のテスト (`tests/smp.sh`) が通る (済) |
 | M4.3 | `pv-run`: 対象プログラムを最初の命令から guest で動かし、ホスト側に書き換え可能なものを残さない | 既存プログラムがネイティブと同じ結果、攻撃テストが通る (済、`tests/run.sh`) |
-| M5 | XoM。コードを読める syscall (`write(fd, code)` など) は、ホスト側のマッピングを `PROT_NONE` にして防ぐ案 (要確認) | コード読み出しで違反を検出、通常実行は継続 |
+| M5 | XoM。guest の読み出しは EPT、syscall 経由はホスト側の `PROT_NONE` で防ぐ | コード読み出しで違反を検出、通常実行は継続 (済、`tests/xom.sh`。`libcrypto` の扱いは未決) |
 | M6 | fork / exec の継承、スレッド、シグナル | 子プロセスと exec 後も VM 内で動く |
 | M7 | 評価 | JIT-ROP 風 PoC を止める。nested 上なので性能は参考値 |
 
@@ -163,5 +190,4 @@ Dune の sandbox は syscall ごとに引数を検査するが、`ioctl` や一�
 
 ## 未決事項
 
-- XoM 範囲の決め方: 起動時に `PT_LOAD` (PF_X) を列挙 + mmap/mprotect の中継時に更新、で始める。
-- 違反時の扱い: まずはログのみ、次にプロセス停止。
+- `libcrypto` のようにコード内のデータを読むライブラリの扱い (ページ単位の除外、ファイル単位の除外、再ビルド)。

@@ -45,4 +45,10 @@ void pv_invept_on_cpus(const struct cpumask *mask, u64 eptp);
 long pv_test_run(struct pv_test_run *r);
 long pv_vm_create(void);
 
+/* pv_xom.c */
+int pv_xom_init(void);
+void pv_xom_exit(void);
+void pv_xom_record(u64 rip, u64 addr);
+long pv_xom_read_log(struct pv_xom_log __user *ulog);
+
 #endif /* PV_H */
