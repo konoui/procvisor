@@ -15,10 +15,21 @@ Dune のような「プロセス単位の薄いハイパーバイザ」をフル
 kmod/          カーネルモジュール
   pv_probe.c   M0: VMX/EPT 機能の確認
   pv_*.c       pv.ko 本体 (/dev/procvisor)
+runtime/       pv-run: 対象プログラムを VM 内で起動するランタイム
 tools/pvctl.c  /dev/procvisor の操作
 tests/mN.sh    各マイルストーンのテスト (インスタンス上で root で実行)
 scripts/ec2/   使い捨てインスタンスでのテスト実行と後始末
 ```
+
+## 使い方 (x86 の対象マシン上、root)
+
+```sh
+make -C kmod && make -C tools && make -C runtime
+insmod kmod/kvm-intel.ko && tools/pvctl on
+runtime/pv-run /bin/ls -l
+```
+
+スレッド、fork / exec、シグナルハンドラは未対応 (拒否する)。
 
 ## テストの実行
 

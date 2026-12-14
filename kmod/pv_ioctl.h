@@ -83,6 +83,12 @@ struct pv_vcpu_stats {
 	__u64 migrations;
 };
 
+/* PV_IOC_HIDE: page-aligned range of the process's addresses. */
+struct pv_range {
+	__u64 start;
+	__u64 len;
+};
+
 struct pv_vm_stats {
 	__u64 ept_faults;	/* leaves installed */
 	__u64 pfnmap_faults;	/* ... of them VM_PFNMAP (vvar) */
@@ -104,6 +110,12 @@ struct pv_vm_stats {
 #define PV_IOC_CREATE_VCPU	_IO(PV_IOC_MAGIC, 0x21)		/* returns a vCPU fd */
 #define PV_IOC_FLUSH		_IO(PV_IOC_MAGIC, 0x22)		/* drop all guest mappings (debug) */
 #define PV_IOC_VM_STATS		_IOR(PV_IOC_MAGIC, 0x23, struct pv_vm_stats)
+/*
+ * Never map the range in the guest, whatever the process maps there: access
+ * ends in PV_EXIT_MEMFAULT. Cannot be undone; at most PV_MAX_HIDDEN ranges.
+ */
+#define PV_IOC_HIDE		_IOW(PV_IOC_MAGIC, 0x24, struct pv_range)
+#define PV_MAX_HIDDEN		8
 /* on a vCPU fd */
 #define PV_IOC_RUN		_IOWR(PV_IOC_MAGIC, 0x30, struct pv_run)
 #define PV_IOC_VCPU_STATS	_IOR(PV_IOC_MAGIC, 0x31, struct pv_vcpu_stats)

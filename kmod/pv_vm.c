@@ -237,6 +237,17 @@ static int pv_follow_pfnmap(struct mm_struct *mm, struct vm_area_struct *vma, u6
 	return write && !*writable ? -EFAULT : 0;
 }
 
+/* Is the page at @va kept from the guest? mmu_lock held. */
+static bool pv_vm_hidden(struct pv_vm *vm, u64 va)
+{
+	unsigned int i;
+
+	for (i = 0; i < vm->nr_hidden; i++)
+		if (va - vm->hidden[i].start < vm->hidden[i].len)
+			return true;
+	return false;
+}
+
 /*
  * Map the page behind @va. Returns 0 (mapped, or the guest should simply
  * refault), -EFAULT if the process may not access it, or another errno.
@@ -306,7 +317,9 @@ int pv_vm_fault(struct pv_vm *vm, u64 gpa, u64 va, bool write, bool fetch, bool 
 	need = write ? PV_EPT_W : fetch ? PV_EPT_X : PV_EPT_R;
 
 	spin_lock(&vm->mmu_lock);
-	if (vm->mm_dead || vm->mmu_seq != seq ||
+	if (pv_vm_hidden(vm, va)) {
+		ret = -EFAULT;
+	} else if (vm->mm_dead || vm->mmu_seq != seq ||
 	    (vm->mmu_in_progress && va < vm->inv_end && va + PAGE_SIZE > vm->inv_start)) {
 		vm->stats.fault_retries++;	/* the page may be stale: refault */
 	} else {
@@ -335,7 +348,7 @@ int pv_vm_fault(struct pv_vm *vm, u64 gpa, u64 va, bool write, bool fetch, bool 
 
 	if (page)
 		put_page(page);		/* the notifier keeps the mapping valid from here */
-	return 0;
+	return ret;
 }
 
 /* ---- lifetime ------------------------------------------------------------ */
@@ -381,10 +394,32 @@ static long pv_vm_flush(struct pv_vm *vm)
 	return 0;
 }
 
+static long pv_vm_hide(struct pv_vm *vm, const struct pv_range *r)
+{
+	long ret = 0;
+
+	if (current->mm != vm->mm)
+		return -EPERM;
+	if (!r->len || !PAGE_ALIGNED(r->start | r->len) || r->start >= TASK_SIZE_MAX ||
+	    r->len > TASK_SIZE_MAX - r->start)
+		return -EINVAL;
+	spin_lock(&vm->mmu_lock);
+	if (vm->nr_hidden == PV_MAX_HIDDEN) {
+		ret = -ENOSPC;
+	} else {
+		vm->hidden[vm->nr_hidden++] = *r;
+		pv_vm_zap_va(vm, r->start, r->start + r->len);
+		pv_vm_flush_tlb(vm);
+	}
+	spin_unlock(&vm->mmu_lock);
+	return ret;
+}
+
 static long pv_vm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct pv_vm *vm = file->private_data;
 	struct pv_vm_stats st;
+	struct pv_range range;
 
 	switch (cmd) {
 	case PV_IOC_CREATE_VCPU:
@@ -393,6 +428,10 @@ static long pv_vm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return pv_vcpu_create(vm);
 	case PV_IOC_FLUSH:
 		return pv_vm_flush(vm);
+	case PV_IOC_HIDE:
+		if (copy_from_user(&range, (void __user *)arg, sizeof(range)))
+			return -EFAULT;
+		return pv_vm_hide(vm, &range);
 	case PV_IOC_VM_STATS:
 		spin_lock(&vm->mmu_lock);
 		st = vm->stats;

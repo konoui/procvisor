@@ -14,3 +14,8 @@
 .logs/
 user-data.dry-run.sh
 .dev/
+# built on the target
+runtime/pv-run
+tools/pvctl
+tools/*_test
+tools/*_test_static

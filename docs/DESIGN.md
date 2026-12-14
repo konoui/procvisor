@@ -88,6 +88,36 @@ guest に使わせないので、対象アプリを guest ring 3 で動かす。
   1 回余分にフォールトするだけ。ページが変わる、または権限が減る差し替えは、全 CPU に IPI で INVEPT する。
 - 今はホスト側で作ったスレッドがそれぞれ vCPU を持つ形だけ。guest からの clone は M6 まで -ENOSYS。
 
+### pv-run (runtime/)
+
+対象プログラムを最初の命令から guest で動かすローダー兼ランタイム。libc なしの静的バイナリで、
+固定アドレス (1 TiB) に 1 つの連続した範囲として置く。`tools/libpv.c` は関数単位のテスト用として残す。
+
+ランタイムのメモリは 2 つの経路から守る。どちらか一方では足りない (外すと攻撃テストが失敗することを確認済み)。
+
+| 経路 | 守り方 |
+|---|---|
+| guest が直接触る | `PV_IOC_HIDE`: 範囲を EPT に載せない。解除はできない |
+| カーネルに触らせる (`read(0, ランタイム, n)`、iovec の中のポインタなど) | ランタイム専用の保護キー。代行する syscall の間だけ PKRU で禁止するので、ポインタがどこにあっても EFAULT |
+
+保護キーが効かない、または VM の外で動く経路は `runtime/relay.c` で拒否する。
+
+- マッピング変更 (`munmap` / `mprotect` / `mmap(MAP_FIXED)` / `mremap` / `madvise`) がランタイムに重なる: EPERM
+- `/proc/<pid>/mem`: 開いた後の fd の実体を見て EACCES。パス文字列では判定しない (リンクや dirfd で迂回できる)
+- `process_vm_*`、`ptrace`、`userfaultfd`、`io_uring`、`pkey_*`: ENOSYS
+- procvisor の ioctl: ENOTTY (自前の VM を作られると、隠した範囲が見える)。vCPU fd は guest には EBADF
+- fork / clone / execve、シグナルハンドラの登録: ENOSYS (`SIG_IGN` / `SIG_DFL` は可)
+
+ランタイムが guest のポインタを自分で読み書きするときは `process_vm_readv/writev` を使う
+(不正なアドレスでも落ちない。キーを無視するので範囲を先に検査する)。
+
+制約:
+- PKU のない CPU では起動しない。root 権限が必要 (`/dev/procvisor`)。
+- スタックは自動で伸びないので、最初から `RLIMIT_STACK` (上限 64 MiB) の大きさで確保する。
+- スクリプト (`#!`) は未対応。`/proc/self/exe` は `readlink` だけ対象プログラムを返し、`open` は pv-run を返す。
+- root が `/proc/self/mem` を別名で bind mount して開く経路は検出しない (守る範囲の外)。
+- guest が落ちたときは、ネイティブと同じシグナルでプロセスを終える。
+
 ## マイルストーン
 
 | # | 内容 | 完了条件 |
@@ -99,7 +129,7 @@ guest に使わせないので、対象アプリを guest ring 3 で動かす。
 | M4 | EPT の遅延作成と mmu_notifier | malloc / mmap / munmap を繰り返すテストが通る (済) |
 | M4.1 | 対象を guest ring 3 へ、execve / execveat の拒否 | 特権命令が #GP で止まる (済) |
 | M4.2 | `pv_vm` (mm ごと) と `pv_vcpu` (スレッドごと) の分離 | M3 / M4 のテストと、複数 vCPU のテスト (`tests/smp.sh`) が通る (済) |
-| M4.3 | `pv-run`: 独立したランタイムが対象プログラムを起動し、自分の領域を EPT から隠す | guest からランタイムに触れると MEMFAULT |
+| M4.3 | `pv-run`: 独立したランタイムが対象プログラムを起動し、自分の領域を EPT から隠す | guest からランタイムに触れると MEMFAULT (済、`tests/run.sh`) |
 | M5 | XoM。コードを読める syscall (`write(fd, code)`、`/proc/self/mem` など) の対策を含む | コード読み出しで違反を検出、通常実行は継続 |
 | M6 | fork / exec の継承、スレッド、シグナル | 子プロセスと exec 後も VM 内で動く |
 | M7 | 評価 | JIT-ROP 風 PoC を止める。nested 上なので性能は参考値 |

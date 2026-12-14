@@ -45,6 +45,8 @@ struct pv_vm {
 	unsigned long mmu_seq;		/* bumped at the end of every invalidation */
 	int mmu_in_progress;		/* invalidations between start and end ... */
 	u64 inv_start, inv_end;		/* ... and the union of their ranges */
+	struct pv_range hidden[PV_MAX_HIDDEN];	/* only ever added to */
+	unsigned int nr_hidden;
 	struct pv_vm_stats stats;
 };
 

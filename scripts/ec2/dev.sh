@@ -298,9 +298,9 @@ cmd_sync() {
 	ensure_ingress
 	(cd "$ROOT" && COPYFILE_DISABLE=1 tar -czf - --exclude '*.o' --exclude '*.ko' \
 		--exclude '*.mod' --exclude '*.mod.c' --exclude '.*.cmd' --exclude '*.order' \
-		--exclude '*.symvers' --exclude 'tools/pvctl' kmod tools tests) |
+		--exclude '*.symvers' --exclude 'tools/pvctl' kmod runtime tools tests) |
 		pv_ssh 'sudo mkdir -p /root/pv && sudo tar -xzf - -C /root/pv --no-same-owner'
-	log "synced kmod tools tests -> /root/pv"
+	log "synced kmod runtime tools tests -> /root/pv"
 }
 
 cmd_run() {
