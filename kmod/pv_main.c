@@ -75,22 +75,29 @@ static int __init pv_init(void)
 		return ret;
 	}
 
-	ret = misc_register(&pv_misc);
+	ret = pv_proc_init();
 	if (ret) {
 		pv_xom_exit();
 		pv_vmx_exit();
 		return ret;
 	}
 
-	pv_proc_init();
+	ret = misc_register(&pv_misc);
+	if (ret) {
+		pv_proc_exit();
+		pv_xom_exit();
+		pv_vmx_exit();
+		return ret;
+	}
+
 	pr_info(PV_NAME ": loaded\n");
 	return 0;
 }
 
 static void __exit pv_exit(void)
 {
-	pv_proc_exit();
 	misc_deregister(&pv_misc);
+	pv_proc_exit();
 	pv_xom_exit();
 	pv_vmx_exit();
 	pr_info(PV_NAME ": unloaded\n");

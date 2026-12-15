@@ -1,7 +1,7 @@
 CFLAGS ?= -O2 -g -Wall -Wextra
 CPPFLAGS += -I../kmod
 
-all: pvctl m3_test m4_test smp_test rt_test rt_test_static xom_test proc_test sig_test
+all: pvctl m3_test m4_test smp_test rt_test rt_test_static xom_test proc_test sig_test thr_test
 
 pvctl: pvctl.c ../kmod/pv_ioctl.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ pvctl.c
@@ -30,7 +30,10 @@ proc_test: proc_test.c ../kmod/pv_ioctl.h
 sig_test: sig_test.c ../kmod/pv_ioctl.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ sig_test.c
 
+thr_test: thr_test.c ../kmod/pv_ioctl.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -pthread -o $@ thr_test.c
+
 clean:
-	rm -f pvctl m3_test m4_test smp_test rt_test rt_test_static xom_test proc_test sig_test
+	rm -f pvctl m3_test m4_test smp_test rt_test rt_test_static xom_test proc_test sig_test thr_test
 
 .PHONY: all clean

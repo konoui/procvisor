@@ -10,6 +10,7 @@
 #include <linux/maple_tree.h>
 #include <linux/mmu_notifier.h>
 #include <linux/refcount.h>
+#include <linux/xarray.h>
 #include <linux/spinlock.h>
 
 #include "pv_ept.h"
@@ -42,8 +43,19 @@ struct pv_vm {
 	/* Set by PV_IOC_START, inherited on fork: see pv_proc.c. */
 	struct file *runner;		/* pv-run */
 	struct list_head node;		/* on pv_managed if there is a runner */
-	const void *exec_bprm;		/* the exec that was redirected to pv-run */
-	u64 exec_mask;			/* signal mask to pass on to it */
+	struct xarray threads;		/* pid -> vCPU, if there is a runner */
+	struct pv_sigacts *acts;	/* see pv_signal.c */
+	spinlock_t fork_lock;
+	struct list_head forks;		/* children that have not yet asked for their state */
+	unsigned int nr_forks;
+	u64 fork_id;			/* of the latest one */
+
+	/*
+	 * One system call at a time that changes mappings, or copies them for
+	 * a fork: from before the call until its result is in @xo. 0 if free.
+	 */
+	u64 map_ticket, map_last;
+	wait_queue_head_t map_wait;
 
 	enum pv_xom_mode xom;
 	struct maple_tree xo;		/* VA ranges that are execute-only for the guest */

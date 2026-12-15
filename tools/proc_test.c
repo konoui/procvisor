@@ -118,7 +118,6 @@ static int fork_keeps_registers(void)
 	return status_of(ret);
 }
 
-static void *thread(void *arg) { return arg; }
 
 static void test_fork(void)
 {
@@ -227,10 +226,8 @@ static void test_fork(void)
 
 static void test_refused(void)
 {
-	pthread_t t;
-	int r = pthread_create(&t, NULL, thread, NULL);
+	int r;
 
-	CHECK("thread", r != 0, "refused: %s", strerror(r));
 	r = syscall(SYS_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
 	if (!r)
 		_exit(0);

@@ -149,7 +149,12 @@ static void test_escape(void)
 	int r;
 
 	r = pthread_create(&t, NULL, thread, NULL);
-	CHECK("pthread_create", r != 0, "failed with %s", strerrorname_np(r));
+	if (!r)
+		r = pthread_join(t, NULL);
+	CHECK("pthread_create", !r, "%s", r ? strerrorname_np(r) : "joined");
+	REFUSED("thread-without-files", syscall(SYS_clone, 0x10900 /* VM, SIGHAND, THREAD */, loop,
+						0, 0, 0), ENOSYS);
+	REFUSED("shared-memory-process", syscall(SYS_clone, 0x100 | SIGCHLD, loop, 0, 0, 0), ENOSYS);
 	CHECK("signal-ignore", !sigaction(SIGUSR1, &sa, NULL) && !raise(SIGUSR1), "still here");
 	REFUSED("io_uring", syscall(SYS_io_uring_setup, 1, NULL), ENOSYS);
 	REFUSED("userfaultfd", syscall(SYS_userfaultfd, 0), ENOSYS);

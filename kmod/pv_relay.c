@@ -11,7 +11,7 @@
  *  - what would run the program's code outside the VM is refused (ENOSYS);
  *    processes are continued in a VM of their own, see pv_proc.c;
  *  - what writes to memory regardless of permissions is refused, as that
- *    includes the loop's code;
+ *    includes the loop's code (/proc/<pid>/mem: see pv_proc.c);
  *  - what acts on the host thread instead of the guest is emulated.
  */
 #include <linux/kernel.h>
@@ -56,31 +56,6 @@ static long pv_relay_arch_prctl(struct pv_vcpu *v, u64 code, u64 addr)
 	default:
 		return -EINVAL;		/* shadow stacks etc. would apply to the host thread */
 	}
-}
-
-/*
- * /proc/<pid>/mem writes to a process without regard for page permissions.
- * Look at what was opened, not at the path: links, directory fds and bind
- * mounts lead there too.
- */
-static long pv_relay_check_open(long fd)
-{
-	struct file *file;
-	bool mem;
-
-	if (fd < 0)
-		return fd;
-	file = fget_raw(fd);
-	if (!file)
-		return fd;
-	mem = file_inode(file)->i_sb->s_magic == PROC_SUPER_MAGIC &&
-	      S_ISREG(file_inode(file)->i_mode) &&
-	      !strcmp(file->f_path.dentry->d_name.name, "mem");
-	fput(file);
-	if (!mem)
-		return fd;
-	close_fd(fd);
-	return -EACCES;
 }
 
 /*
@@ -142,6 +117,47 @@ static bool pv_relay_with_mask(struct pv_vcpu *v, struct pv_call *call, u64 set,
 	return true;
 }
 
+/*
+ * Wait for our turn to change mappings. False: a signal came first, the guest
+ * has to make the call again. The turn ends in pv_vcpu_resume(), so it is not a
+ * mutex; nobody holds it for longer than the process lives.
+ */
+bool pv_map_lock(struct pv_vcpu *v)
+{
+	struct pv_vm *vm = v->vm;
+	bool ok;
+
+	spin_lock(&vm->map_wait.lock);
+	ok = !wait_event_interruptible_locked(vm->map_wait, !vm->map_ticket);
+	if (ok)
+		v->map_ticket = vm->map_ticket = ++vm->map_last;
+	spin_unlock(&vm->map_wait.lock);
+	if (!ok) {
+		v->rip -= 2;
+		v->dirty |= PV_HAS_RIP;
+		v->pending = PV_PENDING_NONE;
+	}
+	return ok;
+}
+
+/* A fork's turn is ended by the parent or the child, whoever is first. */
+void pv_map_unlock(struct pv_vm *vm, u64 ticket)
+{
+	spin_lock(&vm->map_wait.lock);
+	if (vm->map_ticket == ticket) {
+		vm->map_ticket = 0;
+		wake_up_locked(&vm->map_wait);
+	}
+	spin_unlock(&vm->map_wait.lock);
+}
+
+static bool pv_relay_done_unlock(struct pv_vcpu *v, long ret)
+{
+	pv_map_unlock(v->vm, v->map_ticket);
+	v->map_ticket = 0;
+	return pv_relay_done(v, ret);
+}
+
 static bool pv_relay_pass(struct pv_vcpu *v, struct pv_call *call, enum pv_pending pending)
 {
 	*call = (struct pv_call) {
@@ -196,8 +212,7 @@ bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call)
 		return pv_relay_fork(v, call);
 	case __NR_execve:
 	case __NR_execveat:
-		WRITE_ONCE(v->vm->exec_bprm, NULL);	/* see pv_load_binary() */
-		v->vm->exec_mask = v->sig.mask;
+		v->exec_bprm = NULL;		/* see pv_load_binary() */
 		break;
 
 	case __NR_clone3:		/* glibc falls back to clone */
@@ -231,9 +246,11 @@ bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call)
 	case __NR_mremap:
 		if (!v->vm->xom)
 			break;
+		if (!pv_map_lock(v))
+			return false;
 		/* Since 6.17 one call can move several mappings, code and data. */
 		if (nr == __NR_mremap && !pv_vm_xo_uniform(v->vm, v->gpr.rdi, v->gpr.rsi))
-			return pv_relay_done(v, -EFAULT);
+			return pv_relay_done_unlock(v, -EFAULT);
 		pv_relay_pass(v, call, PV_PENDING_MAP);
 		if ((nr == __NR_mmap || nr == __NR_mprotect) && pv_wants_xo(v, v->gpr.rdx))
 			call->arg[2] = PROT_NONE;
@@ -253,6 +270,9 @@ bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call)
 		/* Not tracked: would be readable code, or lie over execute-only memory. */
 		if (v->vm->xom && (v->gpr.rdx & (SHM_EXEC | SHM_REMAP)))
 			return pv_relay_done(v, -EINVAL);
+		/* It may land where another thread is just removing code. */
+		if (v->vm->xom && !pv_map_lock(v))
+			return false;
 		break;
 
 	/* Signals: see pv_signal.c. */
@@ -262,6 +282,8 @@ bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call)
 		return pv_relay_done(v, pv_sys_rt_sigprocmask(v, a, b, v->gpr.rdx, v->gpr.r10));
 	case __NR_sigaltstack:
 		return pv_relay_done(v, pv_sys_sigaltstack(v, a, b));
+	case __NR_rt_sigpending:
+		return pv_relay_done(v, pv_sys_rt_sigpending(v, a, b));
 	case __NR_rt_sigreturn:
 		pv_sys_rt_sigreturn(v);
 		v->pending = PV_PENDING_NONE;
@@ -304,14 +326,6 @@ bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call)
 			return pv_relay_done(v, -ENOSYS);
 		break;
 
-	case __NR_open:
-	case __NR_openat:
-	case __NR_openat2:
-	case __NR_creat:
-	case __NR_open_by_handle_at:
-	case __NR_open_tree:
-		return pv_relay_pass(v, call, PV_PENDING_OPEN);
-
 	/* The vCPU fd does not exist for the guest, nor do procvisor's ioctls:
 	   they would run code of its choice in a VM of its own making. */
 	case __NR_ioctl:
@@ -343,6 +357,19 @@ bool pv_relay_repeatable(const struct pv_vcpu *v)
 	case __NR_epoll_pwait2:
 	case __NR_semop:
 	case __NR_semtimedop:
+	case __NR_rt_sigtimedwait:
+	case __NR_io_getevents:
+	/* With a timeout on the socket. EINTR means that nothing was moved. */
+	case __NR_read:
+	case __NR_readv:
+	case __NR_recvfrom:
+	case __NR_recvmsg:
+	case __NR_write:
+	case __NR_writev:
+	case __NR_sendto:
+	case __NR_sendmsg:
+	case __NR_accept:
+	case __NR_accept4:
 		return true;
 	}
 	return false;
@@ -374,8 +401,6 @@ bool pv_relay_end(struct pv_vcpu *v, long result, struct pv_call *call)
 	if (v->sig.mask_saved && result != -EINTR)
 		pv_signal_end_mask(v);
 	switch (v->pending) {
-	case PV_PENDING_OPEN:
-		return pv_relay_done(v, pv_relay_check_open(result));
 	case PV_PENDING_CLOSE_RANGE:
 		if (!result)
 			return pv_relay_close_above(v, call);

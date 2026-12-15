@@ -360,7 +360,7 @@ static void test_storm(void)
 	set(SIGALRM, counting, SA_RESTART, 0);
 	count = 0;
 	timer_ms(1, 1);
-	for (i = 0; i < 60000; i++) {
+	for (i = 0; i < 60000 || count < 50; i++) {
 		in = i;
 		r = write(p[1], &in, sizeof(in));
 		bad += r != sizeof(in);
@@ -368,7 +368,7 @@ static void test_storm(void)
 		bad += r != sizeof(out) || out != in;
 	}
 	timer_ms(0, 0);
-	CHECK("storm", !bad && count > 20, "%d wrong, %d signals", bad, (int)count);
+	CHECK("storm", !bad, "%d wrong, %d signals", bad, (int)count);
 	close(p[0]);
 	close(p[1]);
 }

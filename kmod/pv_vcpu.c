@@ -355,18 +355,23 @@ static void pv_vcpu_skip(struct pv_vcpu *v, unsigned int len)
 	v->dirty |= PV_HAS_RIP;
 }
 
-/* The host may not read execute-only memory: force is needed to look at it. */
-static bool pv_vcpu_at_syscall(struct pv_vcpu *v)
+/*
+ * 1 if the guest is at a SYSCALL, else 0. The host may not read execute-only
+ * memory: force is needed to look at it. Neither way can read anything once
+ * the process is being killed: -EINTR then, it is no invalid opcode.
+ */
+static int pv_vcpu_at_syscall(struct pv_vcpu *v)
 {
 	u8 insn[2];
+	bool ok;
 
-	if (pv_vm_is_xo(v->vm, v->rip) || pv_vm_is_xo(v->vm, v->rip + 1)) {
-		if (access_process_vm(current, v->rip, insn, sizeof(insn), FOLL_FORCE) !=
-		    sizeof(insn))
-			return false;
-	} else if (copy_from_user(insn, (const void __user *)v->rip, sizeof(insn))) {
-		return false;
-	}
+	if (pv_vm_is_xo(v->vm, v->rip) || pv_vm_is_xo(v->vm, v->rip + 1))
+		ok = access_process_vm(current, v->rip, insn, sizeof(insn), FOLL_FORCE) ==
+		     sizeof(insn);
+	else
+		ok = !copy_from_user(insn, (const void __user *)v->rip, sizeof(insn));
+	if (!ok)
+		return fatal_signal_pending(current) ? -EINTR : 0;
 	return insn[0] == 0x0f && insn[1] == 0x05;
 }
 
@@ -411,7 +416,10 @@ static int pv_vcpu_handle_exit(struct pv_vcpu *v, struct pv_exit_info *ex, struc
 			return 0;
 		}
 		/* SYSCALL with EFER.SCE=0 is #UD at the instruction. */
-		if (vector == UD_VECTOR && pv_vcpu_at_syscall(v)) {
+		ret = vector == UD_VECTOR ? pv_vcpu_at_syscall(v) : 0;
+		if (ret < 0)
+			return ret;
+		if (ret) {
 			v->gpr.rcx = v->rip + 2;
 			v->gpr.r11 = v->rflags;
 			pv_vcpu_skip(v, 2);
@@ -636,7 +644,10 @@ static long pv_vcpu_start(struct pv_vcpu *v, const struct pv_start __user *ustar
 		ret = pv_vm_manage(v->vm);
 		if (!ret)
 			ret = pv_signal_init(v, NULL);
+		if (!ret)
+			ret = pv_vcpu_adopt(v);
 		if (!ret) {
+			v->first = true;
 			v->fd = start.fd;
 			v->managed = true;
 		}
@@ -677,12 +688,28 @@ static void pv_vcpu_set_call(struct pt_regs *regs, const struct pv_call *call)
 	regs->r9 = call->arg[5];
 }
 
+int pv_vcpu_adopt(struct pv_vcpu *v)
+{
+	v->task = current;
+	return xa_insert(&v->vm->threads, task_pid_nr(current), v, GFP_KERNEL_ACCOUNT);
+}
+
+static void pv_vcpu_exit(struct pv_vcpu *v)
+{
+	xa_erase(&v->vm->threads, task_pid_nr(current));
+	v->task = NULL;
+	if (v->first)
+		pv_signal_free(v);	/* the fd still refers to the rest */
+	else
+		pv_vcpu_free(v);
+}
+
 /* See PV_IOC_RESUME in pv_ioctl.h: returns with the next system call to make. */
 static long pv_vcpu_resume(struct pv_vcpu *v, long result)
 {
 	struct pt_regs *regs = current_pt_regs();
 	struct pv_call call;
-	bool cancelled, spurious;
+	bool cancelled;
 	struct pv_run run;
 	long ret;
 
@@ -702,12 +729,27 @@ static long pv_vcpu_resume(struct pv_vcpu *v, long result)
 		pv_vcpu_set_call(regs, &call);
 		return call.nr;
 	}
+	/* All threads come with the fd of the first one. */
+	if (v->task != current) {
+		struct pv_vcpu *first = v;
+
+		v = xa_load(&first->vm->threads, task_pid_nr(current));
+		if (!v)
+			v = pv_thread_child(first, regs->r12);
+		if (IS_ERR(v)) {
+			pr_info_ratelimited(PV_NAME ": %s[%d]: cannot set up the thread: %ld\n",
+					    current->comm, task_pid_nr(current), PTR_ERR(v));
+			force_sig(SIGKILL);
+			return -ERESTARTNOINTR;
+		}
+	}
 	if (!mutex_trylock(&v->lock))
 		return -EBUSY;
-	pv_signal_resume(v, regs, &cancelled, &spurious);
+	cancelled = pv_signal_resume(v, regs);
 	if (v->pending != PV_PENDING_NONE) {
-		if (!cancelled && result == -EINTR && spurious && pv_relay_repeatable(v))
-			result = -ERESTARTNOINTR;
+		/* EINTR only if a handler is going to run, else once more. */
+		if (result == -EINTR && pv_relay_repeatable(v))
+			result = -ERESTARTNOHAND;
 		if (cancelled || (result <= -ERESTARTSYS && result >= -ERESTART_RESTARTBLOCK)) {
 			if (pv_relay_interrupted(v, result, cancelled)) {
 				call = v->call;
@@ -716,11 +758,21 @@ static long pv_vcpu_resume(struct pv_vcpu *v, long result)
 		} else if (pv_relay_end(v, result, &call)) {
 			goto make_call;
 		}
+		if (v->map_ticket) {
+			pv_map_unlock(v->vm, v->map_ticket);
+			v->map_ticket = 0;
+		}
 	}
 	for (;;) {
 		if (pv_signal_deliver(v)) {
-			ret = -ERESTARTNOINTR;	/* to be killed */
+			ret = -ERESTARTNOINTR;	/* the kernel's turn: kill or stop us */
 			goto unlock;
+		}
+		if (v->sig.resume_block) {	/* nanosleep() etc. go on where they were */
+			v->sig.resume_block = false;
+			call = (struct pv_call) { .nr = __NR_restart_syscall };
+			v->pending = PV_PENDING_RESULT;
+			break;
 		}
 		memset(&run, 0, sizeof(run));
 		ret = pv_vcpu_run_guest(v, &run);
@@ -747,6 +799,8 @@ make_call:
 	ret = call.nr;			/* ends up in rax */
 unlock:
 	mutex_unlock(&v->lock);
+	if (ret == __NR_exit)
+		pv_vcpu_exit(v);	/* this thread does not come back */
 	return ret;
 }
 
@@ -774,7 +828,6 @@ static long pv_vcpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 
 void pv_vcpu_free(struct pv_vcpu *v)
 {
-	pv_fork_drop_all(v);
 	pv_signal_free(v);
 	if (v->lv.pa)
 		pv_vmcs_release(&v->lv);
@@ -792,7 +845,18 @@ void pv_vcpu_free(struct pv_vcpu *v)
 
 static int pv_vcpu_release(struct inode *inode, struct file *file)
 {
-	pv_vcpu_free(file->private_data);
+	struct pv_vcpu *first = file->private_data, *v;
+	unsigned long pid;
+
+	/* The process has ended or called exec: no thread uses its vCPU any more. */
+	if (first->managed) {
+		xa_for_each(&first->vm->threads, pid, v) {
+			xa_erase(&first->vm->threads, pid);
+			if (v != first)
+				pv_vcpu_free(v);
+		}
+	}
+	pv_vcpu_free(first);
 	return 0;
 }
 
@@ -816,8 +880,6 @@ struct pv_vcpu *pv_vcpu_new(struct pv_vm *vm)
 	v->vm = vm;
 	mutex_init(&v->lock);
 	INIT_LIST_HEAD(&v->lv.node);
-	spin_lock_init(&v->fork_lock);
-	INIT_LIST_HEAD(&v->forks);
 	v->lv.cpu = -1;
 	v->host_cpu = -1;
 

@@ -34,7 +34,7 @@
 #include <asm/processor.h>
 
 #include "pv.h"
-#include "pv_vm.h"
+#include "pv_vcpu.h"
 
 #define PV_PTE_P	BIT_ULL(0)
 #define PV_PTE_RW	BIT_ULL(1)
@@ -303,8 +303,8 @@ int pv_vm_fault(struct pv_vm *vm, u64 gpa, u64 va, enum pv_access acc, bool *flu
 		return 0;
 	if (ret)
 		return ret;
-	if (n != 1)
-		return n == -ENOMEM ? -ENOMEM : -EFAULT;
+	if (n != 1)	/* -EINTR: being killed, e.g. by another thread's exec */
+		return n == -ENOMEM || n == -EINTR ? n : -EFAULT;
 	if (!pfnmap)
 		pa = page_to_phys(page);
 	else if (!pfn_valid(pa >> PAGE_SHIFT))
@@ -392,9 +392,11 @@ int pv_vm_set_xo(struct pv_vm *vm, u64 start, u64 len, bool xo)
 	ret = mtree_store_range(&vm->xo, start, end - 1, xo ? xa_mk_value(1) : NULL, GFP_KERNEL);
 	/*
 	 * The mmu_notifier need not have run: PROT_NONE to PROT_NONE is no
-	 * change for the host.
+	 * change for the host. A fault that looked before must not install
+	 * what it found.
 	 */
 	spin_lock(&vm->mmu_lock);
+	vm->mmu_seq++;
 	if (pv_vm_zap_va(vm, start, end))
 		pv_vm_flush_tlb(vm);
 	spin_unlock(&vm->mmu_lock);
@@ -407,6 +409,9 @@ static void pv_vm_free(struct pv_vm *vm)
 {
 	int i;
 
+	pv_fork_drop_all(vm);
+	pv_signal_free_acts(vm->acts);
+	xa_destroy(&vm->threads);
 	pv_vm_unmanage(vm);
 	if (vm->mn_registered)		/* waits for running callbacks; calls ->release */
 		mmu_notifier_unregister(&vm->mn, vm->mm);
@@ -531,7 +536,11 @@ struct pv_vm *pv_vm_new(void)
 	refcount_set(&vm->refs, 1);
 	INIT_LIST_HEAD(&vm->node);
 	spin_lock_init(&vm->mmu_lock);
-	mt_init(&vm->xo);
+	mt_init_flags(&vm->xo, MT_FLAGS_USE_RCU);	/* faults look while a call changes it */
+	xa_init(&vm->threads);
+	spin_lock_init(&vm->fork_lock);
+	INIT_LIST_HEAD(&vm->forks);
+	init_waitqueue_head(&vm->map_wait);
 	vm->mm = current->mm;
 	mmgrab(vm->mm);
 

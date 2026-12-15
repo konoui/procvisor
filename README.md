@@ -30,7 +30,7 @@ insmod kmod/kvm-intel.ko && tools/pvctl on
 runtime/pv-run /bin/ls -l
 ```
 
-fork / exec した子とシグナルハンドラも VM 内で動く。スレッドは未対応 (拒否する)。
+fork / exec した子、シグナルハンドラ、スレッドも VM 内で動く。
 
 ## テストの実行
 

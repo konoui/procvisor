@@ -24,7 +24,6 @@
 enum pv_pending {
 	PV_PENDING_NONE,	/* no system call under way */
 	PV_PENDING_RESULT,	/* just hand it to the guest */
-	PV_PENDING_OPEN,	/* check the new file */
 	PV_PENDING_CLOSE_RANGE,	/* then close the part above our fd */
 	PV_PENDING_CLOSE_ABOVE,
 	PV_PENDING_MAP,		/* note which memory is execute-only now */
@@ -66,18 +65,20 @@ struct pv_vcpu {
 
 	/* After PV_IOC_START, see pv_relay.c. */
 	bool managed;
-	int fd;				/* this vCPU's fd in the process */
+	bool first;			/* the process's fd refers to this one */
+	int fd;				/* the first vCPU's, used by all threads */
 	enum pv_pending pending;	/* what to do with the result of the system call */
 	unsigned int close_hi, close_flags;
 	struct pv_call call;		/* the one user space is to make */
 	struct pv_sigstate sig;
 
-	/* pv_proc.c: children that have not yet asked for their state. */
-	spinlock_t fork_lock;
-	struct list_head forks;
-	unsigned int nr_forks;
-	u64 fork_id;			/* of the latest one */
+	struct task_struct *task;	/* not a reference; NULL after exit */
+	u64 map_ticket;			/* != 0: it is our turn, see pv_vm.map_ticket */
+
+	/* pv_proc.c */
+	u64 fork_id;			/* of the latest child */
 	int tmp_fd;			/* in a new child */
+	const void *exec_bprm;		/* the exec that was redirected to pv-run */
 };
 
 struct pv_vcpu *pv_vcpu_new(struct pv_vm *vm);	/* ERR_PTR */
@@ -90,9 +91,17 @@ u64 pv_guest_rflags(u64 rflags);
 /* pv_proc.c */
 bool pv_relay_fork(struct pv_vcpu *v, struct pv_call *call);
 void pv_fork_failed(struct pv_vcpu *v);
-void pv_fork_drop_all(struct pv_vcpu *v);
-/* In the child, on the parent's vCPU. Like pv_relay_begin(), or an error. */
+void pv_fork_drop_all(struct pv_vm *vm);
+/* In the child, with the parent's fd. 0 and the call to make, or an error. */
 int pv_fork_child(struct pv_vcpu *parent, u64 id, struct pv_call *call);
+/* In a new thread: its vCPU or ERR_PTR. */
+struct pv_vcpu *pv_thread_child(struct pv_vcpu *first, u64 id);
+/* In pv_fork_child() and pv_thread_child(), and for the first thread. */
+int pv_vcpu_adopt(struct pv_vcpu *v);
+
+/* pv_relay.c */
+bool pv_map_lock(struct pv_vcpu *v);
+void pv_map_unlock(struct pv_vm *vm, u64 ticket);
 
 /*
  * pv_relay.c. The guest made the system call in v->gpr. True: user space has

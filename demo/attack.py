@@ -10,6 +10,7 @@ import resource
 import struct
 import subprocess
 import sys
+import threading
 
 RUN, TARGET = "runtime/pv-run", "demo/target"
 SECRET, ADMIN = 0x5EC2E75EC2E7, 0xAD314AD314AD
@@ -53,6 +54,9 @@ class Target:
     def __init__(self, options):
         self.p = subprocess.Popen([RUN, *options, TARGET], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        # A wrong guess can land anywhere, e.g. in a read of an empty pipe.
+        self.timer = threading.Timer(10, self.p.kill)
+        self.timer.start()
 
     def ask(self, op, a=0, b=0):
         try:
@@ -71,6 +75,7 @@ class Target:
         return self.ask("C", 0)[0]
 
     def end(self):
+        self.timer.cancel()
         try:
             self.p.stdin.close()
         except BrokenPipeError:
