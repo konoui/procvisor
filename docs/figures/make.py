@@ -23,7 +23,7 @@ KIND = {  # fill, stroke, title color
 
 class Svg:
     def __init__(self, h, title):
-        self.h, self.parts = h, []
+        self.h, self.parts, self._markers = h, [], set()
         self.parts.append('<rect x="1" y="1" width="%d" height="%d" rx="14" fill="#ffffff" '
                           'stroke="#e5e7eb" stroke-width="2"/>' % (W - 2, h - 2))
         self.text(24, 40, title, 21, weight=700)
@@ -62,19 +62,47 @@ class Svg:
                           'stroke-dasharray="2 3"/>' % (x, y, w, h, fill, stroke))
         self.text(x + 12, y + 20, label, 13, tcolor, 700)
 
-    def arrow(self, pts, color=INK, label=None, at=None, dashed=False, lsize=14,
-              anchor="middle", lcolor=None):
+    def arrow(self, pts, color=INK, label=None, at=None, dashed=False, anchor="middle"):
         d = "M" + " L".join("%g %g" % p for p in pts)
-        mid = "a" + color.strip("#")
-        if mid not in "".join(self.parts[:1]):
-            pass
         self.parts.append('<path d="%s" fill="none" stroke="%s" stroke-width="1.8"%s '
-                          'marker-end="url(#%s)"/>'
-                          % (d, color, ' stroke-dasharray="5 4"' if dashed else "", mid))
-        self._markers = getattr(self, "_markers", set()) | {color}
+                          'marker-end="url(#a%s)"/>'
+                          % (d, color, ' stroke-dasharray="5 4"' if dashed else "", color.strip("#")))
+        self._markers.add(color)
         if label:
-            lx, ly = at
-            self.text(lx, ly, label, lsize, lcolor or color, 400, anchor)
+            self.text(at[0], at[1], label, 14, color, 400, anchor)
+
+    def rect(self, x, y, w, h, fill, rx=4, stroke=None, opacity=None):
+        self.parts.append('<rect x="%g" y="%g" width="%g" height="%g" rx="%g" fill="%s"%s%s/>'
+                          % (x, y, w, h, rx, fill,
+                             ' fill-opacity="%g"' % opacity if opacity is not None else "",
+                             ' stroke="%s"' % stroke if stroke else ""))
+
+    def vline(self, x, y1, y2, width=None):
+        self.parts.append('<line x1="%g" y1="%g" x2="%g" y2="%g" stroke="%s"%s stroke-dasharray="4 4"/>'
+                          % (x, y1, x, y2, LINE, ' stroke-width="%g"' % width if width else ""))
+
+    def panel(self, x, y, w, h, title, items, tsize=16, pad=16, title_dy=28, body_dy=58, gap=24):
+        """A note box with a heading and lines, aligned to the top."""
+        self.box(x, y, w, h, "note", rx=10)
+        self.text(x + pad, y + title_dy, title, tsize, weight=700)
+        self.lines(x + pad, y + body_dy, items, 14, gap=gap)
+
+    def flow(self, y0, pitch, w, h, steps):
+        """Numbered steps top to bottom at x = 48, each joined to the one above."""
+        for i, (title, body, kind) in enumerate(steps):
+            y = y0 + i * pitch
+            self.box(48, y, w, h, kind, title, [body], center=False, size=13, tsize=15)
+            self.num(28, y + h / 2, i + 1)
+            if i:
+                self.arrow([(48 + w / 2, y - (pitch - h)), (48 + w / 2, y - 2)], MUTED)
+
+    def row(self, y, pitch, w, h, steps):
+        """Boxes left to right from x = 24, each joined to the one before."""
+        for i, (name, sub, kind) in enumerate(steps):
+            x = 24 + i * pitch
+            self.box(x, y, w, h, kind, name, [sub], size=13, tsize=15)
+            if i:
+                self.arrow([(x - 30, y + h / 2), (x - 2, y + h / 2)], INK)
 
     def num(self, x, y, n, color="#374151"):
         self.parts.append('<circle cx="%g" cy="%g" r="11" fill="%s"/>' % (x, y, color))
@@ -87,7 +115,7 @@ class Svg:
         markers = "".join(
             '<marker id="a%s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" '
             'markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" '
-            'fill="%s"/></marker>' % (c.strip("#"), c) for c in sorted(getattr(self, "_markers", ())))
+            'fill="%s"/></marker>' % (c.strip("#"), c) for c in sorted(self._markers))
         svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" width="%d" '
                'height="%d" role="img">\n<defs>%s</defs>\n%s\n</svg>\n'
                % (W, self.h, W, self.h, markers, "\n".join(self.parts)))
@@ -101,7 +129,7 @@ def overview():
                           (595, "procvisor", "このリポジトリ")):
         s.text(cx, 78, name, 20, weight=700, anchor="middle")
         s.text(cx, 98, sub, 13, MUTED, anchor="middle")
-    s.raw('<line x1="400" y1="62" x2="400" y2="500" stroke="%s" stroke-dasharray="4 4"/>' % LINE)
+    s.vline(400, 62, 500)
 
     # Dune
     s.region(36, 112, 338, 170, "guest", "VM の中 (VMX non-root)")
@@ -138,7 +166,7 @@ def overview():
     for i, (what, dune, pv) in enumerate(rows):
         y = 522 + i * 32
         if i % 2 == 0:
-            s.raw('<rect x="24" y="%d" width="752" height="32" rx="6" fill="#f3f4f6"/>' % y)
+            s.rect(24, y, 752, 32, "#f3f4f6", rx=6)
         s.text(205, y + 22, dune, 15, anchor="middle")
         s.text(400, y + 22, what, 13, MUTED, 700, "middle")
         s.text(595, y + 22, pv, 15, KIND["guest"][2], 700, "middle")
@@ -153,8 +181,7 @@ def relay():
              (690, "kernel", "Linux", "普通のカーネル")]
     for x, kind, name, sub in lanes:
         s.box(x - 82, 62, 164, 54, kind, name, [sub], size=13, tsize=16)
-        s.raw('<line x1="%d" y1="116" x2="%d" y2="488" stroke="%s" stroke-width="1.5" '
-              'stroke-dasharray="4 4"/>' % (x, x, LINE))
+        s.vline(x, 62 + 54, 488, width=1.5)
     s.arrow([(110, 152), (303, 152)], INK, "① SYSCALL → #UD → VM exit", (206, 143))
     s.box(214, 168, 182, 90, "module", None, ["② 判断", "拒否 / エミュレート", "/ 中継"], size=14)
     s.arrow([(305, 286), (498, 286)], INK, "③ ioctl が戻る (rax = 番号)", (402, 277))
@@ -211,11 +238,7 @@ def address():
     chain = [("アプリの VA", "47 bit", "guest"), ("VM 用の表", "固定", "module"),
              ("VM の物理", "GPA, 46 bit", "guest"), ("EPT", "あとから張る", "module"),
              ("物理アドレス", "実メモリ", "kernel")]
-    for i, (name, sub, kind) in enumerate(chain):
-        x = 24 + i * 152
-        s.box(x, 70, 120, 56, kind, name, [sub], size=13, tsize=15)
-        if i:
-            s.arrow([(x - 30, 98), (x - 2, 98)], INK)
+    s.row(70, 152, 120, 56, chain)
     s.lines(176, 152, ["pv.ko が作る", "1 GiB ページ", "アプリからは見えない"], 13, MUTED, 18,
             anchor="middle")
     s.lines(480, 152, ["最初は空", "フォールトで", "VMA どおりの権限"], 13, MUTED, 18, anchor="middle")
@@ -223,35 +246,33 @@ def address():
     s.text(24, 224, "VA を 512 GiB のスロット単位で GPA に詰める (MAXPHYADDR = 46 bit のため)", 15,
            weight=700)
     s.text(24, 272, "VA", 14, MUTED, 700)
-    s.raw('<rect x="60" y="256" width="716" height="24" rx="4" fill="#f9fafb" stroke="%s"/>' % LINE)
+    s.rect(60, 256, 716, 24, "#f9fafb", stroke=LINE)
     # 128 TiB wide: low 4 TiB, PIE at 0x55.. (about 2/3), mmap area below the stack at the top
     segs = [(60, 24, "#e9d5ff"), (530, 30, "#bfdbfe"), (618, 142, "#bbf7d0"), (760, 16, "#fde68a")]
     for x, w, c in segs:
-        s.raw('<rect x="%d" y="256" width="%d" height="24" rx="4" fill="%s" stroke="#6b7280"/>' % (x, w, c))
+        s.rect(x, 256, w, 24, c, stroke=MUTED)
     s.text(60, 250, "低位 4 TiB", 13, MUTED)
     s.text(545, 250, "バイナリ・ヒープ", 13, MUTED, anchor="middle")
     s.text(689, 250, "mmap 領域 (下へ伸びる)", 13, MUTED, anchor="middle")
     s.text(776, 300, "スタック", 13, MUTED, anchor="end")
     s.text(24, 368, "GPA", 14, MUTED, 700)
-    s.raw('<rect x="60" y="352" width="358" height="24" rx="4" fill="#f9fafb" stroke="%s"/>' % LINE)
+    s.rect(60, 352, 358, 24, "#f9fafb", stroke=LINE)
     gsegs = [(60, 22, "#e9d5ff"), (82, 25, "#bfdbfe"), (107, 6, "#fde68a"), (113, 302, "#bbf7d0"),
              (415, 3, "#e5e7eb")]
     for x, w, c in gsegs:
-        s.raw('<rect x="%d" y="352" width="%d" height="24" rx="3" fill="%s" stroke="#6b7280"/>' % (x, w, c))
+        s.rect(x, 352, w, 24, c, rx=3, stroke=MUTED)
     for (vx, vw, _), (gx, gw, _) in zip([segs[0], segs[1], segs[3], segs[2]], gsegs[:4]):
         s.raw('<path d="M%d 282 L%d 350 L%d 350 L%d 282 z" fill="#9ca3af" fill-opacity="0.15" '
               'stroke="#9ca3af" stroke-dasharray="3 3"/>' % (vx, gx, gx + gw, vx + vw))
     s.text(60, 398, "割り当て順: 低位 → バイナリ・ヒープ → スタック → 残りはすべて mmap 領域", 13, MUTED)
     s.lines(440, 362, ["右端の 1 スロットは内部用", "(VM 用の表を置く)"], 13, MUTED, 18)
 
-    s.box(24, 430, 366, 146, "note", rx=10)
-    s.text(40, 458, "EPT violation のとき", 16, weight=700)
-    s.lines(40, 488, ["1. find_vma で権限を確かめる", "2. get_user_pages でページを得る",
-                      "3. 途中で変化がなければ EPT に張る"], 14, gap=26)
-    s.box(410, 430, 366, 146, "note", rx=10)
-    s.text(426, 458, "Linux がページを動かす・捨てるとき", 16, weight=700)
-    s.lines(426, 488, ["1. mmu_notifier で知る", "2. EPT のエントリを消す",
-                       "3. 使った全 CPU で INVEPT (ページは pin しない)"], 14, gap=26)
+    s.panel(24, 430, 366, 146, "EPT violation のとき",
+            ["1. find_vma で権限を確かめる", "2. get_user_pages でページを得る",
+             "3. 途中で変化がなければ EPT に張る"], gap=26)
+    s.panel(410, 430, 366, 146, "Linux がページを動かす・捨てるとき",
+            ["1. mmu_notifier で知る", "2. EPT のエントリを消す",
+             "3. 使った全 CPU で INVEPT (ページは pin しない)"], gap=26)
     s.save("05-address-translation.svg")
 
 
@@ -263,23 +284,18 @@ def signals():
              ("どこで止まったか見る", "中継ループの位置で、取り消すか結果を残すか決める", "module"),
              ("アプリに配る", "アプリのスタックに rt_sigframe (VM の中のレジスタだけ)", "module"),
              ("VM の中でハンドラを実行", "rt_sigreturn も pv.ko がエミュレート", "guest")]
-    for i, (title, body, kind) in enumerate(steps):
-        y = 64 + i * 86
-        s.box(48, y, 420, 64, kind, title, [body], center=False, size=13, tsize=15)
-        s.num(28, y + 32, i + 1)
-        if i:
-            s.arrow([(258, y - 22), (258, y - 2)], MUTED)
+    s.flow(64, 86, 420, 64, steps)
 
     s.text(492, 82, "④ 中継ループのどこにいたか", 15, weight=700)
     s.box(492, 96, 286, 196, "note", rx=8)
     code = ["mov  $__NR_ioctl, %eax", "mov  %ebx, %edi", "mov  $RESUME, %esi",
             "syscall           # RESUME", "test %rax, %rax", "js   9f", "syscall           # アプリの分",
             "mov  %rax, %rdx"]
-    s.raw('<rect x="498" y="191" width="274" height="66" rx="5" fill="#fde68a" fill-opacity="0.55"/>')
-    s.raw('<rect x="498" y="259" width="274" height="22" rx="5" fill="#fecaca" fill-opacity="0.7"/>')
+    s.rect(498, 191, 274, 66, "#fde68a", rx=5, opacity=0.55)
+    s.rect(498, 259, 274, 22, "#fecaca", rx=5, opacity=0.7)
     s.lines(506, 118, code, 13, INK, 22, mono=True)
-    s.raw('<rect x="492" y="304" width="16" height="16" rx="3" fill="#fde68a"/>')
-    s.raw('<rect x="492" y="360" width="16" height="16" rx="3" fill="#fecaca"/>')
+    s.rect(492, 304, 16, 16, "#fde68a", rx=3)
+    s.rect(492, 360, 16, 16, "#fecaca", rx=3)
     s.lines(516, 317, ["まだ発行していない", "→ 取り消して RESUME へ"], 14, gap=22)
     s.lines(516, 373, ["syscall の途中で止まった", "→ -ERESTART* は pv.ko へ。",
                        "   EINTR か再実行かを決める"], 14, gap=22)
@@ -317,10 +333,9 @@ def processes():
             s.box(x, y, 244, h, kind, title, body, size=13, tsize=15)
             y += h + 18
     s.box(278, 470, 244, 72, "note", None, ["置き換えは Linux の中:", "アプリは口出しできない"], size=14)
-    s.box(538, 340, 244, 160, "note", rx=10)
-    s.text(552, 366, "同時に動くための対策", 15, weight=700)
-    s.lines(552, 394, ["・/proc/self/mem は", "  open の時点で拒否", "・mmap などは 1 つずつ",
-                       "・全シグナルを常にブロック"], 14, gap=24)
+    s.panel(538, 340, 244, 160, "同時に動くための対策",
+            ["・/proc/self/mem は", "  open の時点で拒否", "・mmap などは 1 つずつ",
+             "・全シグナルを常にブロック"], tsize=15, pad=14, title_dy=26, body_dy=54)
     s.text(24, 606, "fork 0.2 → 3.4 ms、fork + exec 0.5 → 6 ms、xz -T2 は +12% (nested 上の参考値)", 14, MUTED)
     s.save("07-processes.svg")
 
@@ -351,11 +366,7 @@ def protect():
     s = Svg(720, "中継ループを書き換えさせない: mseal とページの権限")
     steps = [("mmap (RW)", "ループをコピー", "host"), ("mprotect (R+X)", "書き込み不可に", "host"),
              ("mseal", "権限・配置を封印", "host"), ("pv-run を munmap", "残るのはループだけ", "host")]
-    for i, (name, sub, kind) in enumerate(steps):
-        x = 24 + i * 190
-        s.box(x, 62, 172, 56, kind, name, [sub], size=13, tsize=15)
-        if i:
-            s.arrow([(x - 30, 90), (x - 2, 90)], INK)
+    s.row(62, 190, 172, 56, steps)
 
     s.text(24, 156, "書き換えの経路", 14, MUTED, 700)
     s.text(352, 156, "止めるもの", 14, MUTED, 700)
@@ -374,12 +385,10 @@ def protect():
         s.box(352, y, 210, 42, kind, None, [by], size=13)
         s.box(574, y, 202, 42, "bad" if i == 0 else "good", None, [res], size=14)
 
-    s.box(24, 584, 752, 112, "note", rx=10)
-    s.text(40, 612, "書き換える相手がそもそも少ない", 16, weight=700)
-    s.lines(40, 640, ["・ループはスタックも変数も使わない (rsp = 0、状態は rbx = fd と rdx = 結果だけ)",
+    s.panel(24, 584, 752, 112, "書き換える相手がそもそも少ない", ["・ループはスタックも変数も使わない (rsp = 0、状態は rbx = fd と rdx = 結果だけ)",
                       "・アプリが書けるメモリに、VM の外の状態は何も置かない",
                       "→ syscall のポインタ引数は検査しなくてよい (最初は PKU で守っていたが、使わない形にした)"],
-            14, gap=24)
+            body_dy=56)
     s.save("09-relay-protection.svg")
 
 
@@ -392,12 +401,7 @@ def xom_flow():
              ("成功したら範囲を記録する", "pv_vm.xo (maple tree) に保存し、古い EPT を消す", "module"),
              ("アプリが実行 → EPT violation", "FOLL_FORCE でページを取り、EPT に X だけで張る", "guest"),
              ("アプリが読む → 範囲内なので終了", "log モードは記録して 1 命令だけ読ませる (MTF)", "bad")]
-    for i, (title, body, kind) in enumerate(steps):
-        y = 86 + i * 84
-        s.box(48, y, 396, 62, kind, title, [body], center=False, size=13, tsize=15)
-        s.num(28, y + 31, i + 1)
-        if i:
-            s.arrow([(246, y - 20), (246, y - 2)], MUTED)
+    s.flow(86, 84, 396, 62, steps)
 
     s.text(470, 104, "ほかの syscall", 16, weight=700)
     rows = [("munmap", ["範囲から外す"], "plain"),
@@ -411,10 +415,9 @@ def xom_flow():
         h = 34 + 19 * len(body)
         s.box(470, y, 306, h, kind, title, body, center=False, size=13, tsize=14)
         y += h + 10
-    s.box(24, 602, 752, 96, "note", rx=10)
-    s.text(40, 630, "使うのは 2 つだけ (PKU は使わない)", 16, weight=700)
-    s.lines(40, 658, ["・アプリの命令から: EPT を実行のみにする", "・Linux 経由から: Linux 側のマッピングを PROT_NONE にする"],
-            14, gap=24)
+    s.panel(24, 602, 752, 96, "使うのは 2 つだけ (PKU は使わない)",
+            ["・アプリの命令から: EPT を実行のみにする", "・Linux 経由から: Linux 側のマッピングを PROT_NONE にする"],
+            body_dy=56)
     s.save("04-execute-only-mapping.svg")
 
 

@@ -13,31 +13,31 @@
 <text x="62" y="215.105" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">範囲の更新は 1 つずつ (スレッドと競合しない)</text>
 <circle cx="28" cy="201" r="11" fill="#374151"/>
 <text x="28" y="206" font-size="13" fill="#ffffff" font-weight="700" text-anchor="middle" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">2</text>
-<path d="M246 150 L246 168" fill="none" stroke="#6b7280" stroke-width="1.8" marker-end="url(#a6b7280)"/>
+<path d="M246 148 L246 168" fill="none" stroke="#6b7280" stroke-width="1.8" marker-end="url(#a6b7280)"/>
 <rect x="48" y="254" width="396" height="62" rx="10" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
 <text x="62" y="280.255" font-size="15" fill="#1e6b41" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">Linux には PROT_NONE で発行する</text>
 <text x="62" y="299.105" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">Linux 経由 (write(2) など) では読めなくなる</text>
 <circle cx="28" cy="285" r="11" fill="#374151"/>
 <text x="28" y="290" font-size="13" fill="#ffffff" font-weight="700" text-anchor="middle" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">3</text>
-<path d="M246 234 L246 252" fill="none" stroke="#6b7280" stroke-width="1.8" marker-end="url(#a6b7280)"/>
+<path d="M246 232 L246 252" fill="none" stroke="#6b7280" stroke-width="1.8" marker-end="url(#a6b7280)"/>
 <rect x="48" y="338" width="396" height="62" rx="10" fill="#fdf0e4" stroke="#d9822b" stroke-width="1.6"/>
 <text x="62" y="364.255" font-size="15" fill="#9a5212" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">成功したら範囲を記録する</text>
 <text x="62" y="383.105" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">pv_vm.xo (maple tree) に保存し、古い EPT を消す</text>
 <circle cx="28" cy="369" r="11" fill="#374151"/>
 <text x="28" y="374" font-size="13" fill="#ffffff" font-weight="700" text-anchor="middle" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">4</text>
-<path d="M246 318 L246 336" fill="none" stroke="#6b7280" stroke-width="1.8" marker-end="url(#a6b7280)"/>
+<path d="M246 316 L246 336" fill="none" stroke="#6b7280" stroke-width="1.8" marker-end="url(#a6b7280)"/>
 <rect x="48" y="422" width="396" height="62" rx="10" fill="#e8f1fd" stroke="#2f6fd1" stroke-width="1.6"/>
 <text x="62" y="448.255" font-size="15" fill="#1d4f9e" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">アプリが実行 → EPT violation</text>
 <text x="62" y="467.105" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">FOLL_FORCE でページを取り、EPT に X だけで張る</text>
 <circle cx="28" cy="453" r="11" fill="#374151"/>
 <text x="28" y="458" font-size="13" fill="#ffffff" font-weight="700" text-anchor="middle" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">5</text>
-<path d="M246 402 L246 420" fill="none" stroke="#6b7280" stroke-width="1.8" marker-end="url(#a6b7280)"/>
+<path d="M246 400 L246 420" fill="none" stroke="#6b7280" stroke-width="1.8" marker-end="url(#a6b7280)"/>
 <rect x="48" y="506" width="396" height="62" rx="10" fill="#fdecec" stroke="#d64545" stroke-width="1.6"/>
 <text x="62" y="532.255" font-size="15" fill="#a12828" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">アプリが読む → 範囲内なので終了</text>
 <text x="62" y="551.105" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">log モードは記録して 1 命令だけ読ませる (MTF)</text>
 <circle cx="28" cy="537" r="11" fill="#374151"/>
 <text x="28" y="542" font-size="13" fill="#ffffff" font-weight="700" text-anchor="middle" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">6</text>
-<path d="M246 486 L246 504" fill="none" stroke="#6b7280" stroke-width="1.8" marker-end="url(#a6b7280)"/>
+<path d="M246 484 L246 504" fill="none" stroke="#6b7280" stroke-width="1.8" marker-end="url(#a6b7280)"/>
 <text x="470" y="104" font-size="16" fill="#1f2937" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">ほかの syscall</text>
 <rect x="470" y="118" width="306" height="53" rx="10" fill="#ffffff" stroke="#9ca3af" stroke-width="1.6"/>
 <text x="484" y="139.755" font-size="14" fill="#1f2937" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">munmap</text>
