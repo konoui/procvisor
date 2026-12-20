@@ -7,7 +7,7 @@ Dune のような「プロセス単位の薄いハイパーバイザ」をフル
 - 実行環境: EC2 の nested virtualization 対応インスタンス (既定 c7i-flex.large、Ubuntu 24.04)。
 - 開発: macOS で編集し、EC2 の使い捨てインスタンスでビルド・実行する。
 
-設計とマイルストーンは [docs/DESIGN.md](docs/DESIGN.md)。
+仕組みの説明 (図つき) は [docs/SPEC.md](docs/SPEC.md)、設計の経緯とマイルストーンは [docs/DESIGN.md](docs/DESIGN.md)。
 
 ## 構成
 

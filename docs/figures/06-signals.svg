@@ -1,21 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 650" width="800" height="650" role="img">
 <defs><marker id="a6b7280" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#6b7280"/></marker></defs>
 <rect x="1" y="1" width="798" height="648" rx="14" fill="#ffffff" stroke="#e5e7eb" stroke-width="2"/>
-<text x="24" y="40" font-size="21" fill="#1f2937" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">シグナル: カーネルには配らせず、モジュールが guest に配る</text>
+<text x="24" y="40" font-size="21" fill="#1f2937" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">シグナル: Linux には配らせず、pv.ko がアプリに配る</text>
 <rect x="48" y="64" width="420" height="64" rx="10" fill="#f1f2f5" stroke="#6b7280" stroke-width="1.6"/>
 <text x="62" y="91.255" font-size="15" fill="#374151" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">kill(pid, SIGUSR1)</text>
-<text x="62" y="110.105" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">ホストでは常にブロック (SIGKILL などを除く)、溜まるだけ</text>
+<text x="62" y="110.105" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">Linux 側では常にブロック (SIGKILL などを除く)、溜まるだけ</text>
 <circle cx="28" cy="96" r="11" fill="#374151"/>
 <text x="28" y="101" font-size="13" fill="#ffffff" font-weight="700" text-anchor="middle" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">1</text>
 <rect x="48" y="150" width="420" height="64" rx="10" fill="#fdf0e4" stroke="#d9822b" stroke-width="1.6"/>
 <text x="62" y="177.255" font-size="15" fill="#9a5212" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">到着を知る</text>
-<text x="62" y="196.105" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">signalfd と同じ待ち行列 (signalfd_wqh)</text>
+<text x="62" y="196.105" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">pv.ko は signalfd と同じ待ち行列で知る</text>
 <circle cx="28" cy="182" r="11" fill="#374151"/>
 <text x="28" y="187" font-size="13" fill="#ffffff" font-weight="700" text-anchor="middle" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">2</text>
 <path d="M258 128 L258 148" fill="none" stroke="#6b7280" stroke-width="1.8" marker-end="url(#a6b7280)"/>
 <rect x="48" y="236" width="420" height="64" rx="10" fill="#fdf0e4" stroke="#d9822b" stroke-width="1.6"/>
 <text x="62" y="263.255" font-size="15" fill="#9a5212" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">スレッドを起こす</text>
-<text x="62" y="282.105" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">task_work (TWA_SIGNAL) で syscall や guest から抜けさせる</text>
+<text x="62" y="282.105" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">task_work (TWA_SIGNAL) で syscall や VM から抜けさせる</text>
 <circle cx="28" cy="268" r="11" fill="#374151"/>
 <text x="28" y="273" font-size="13" fill="#ffffff" font-weight="700" text-anchor="middle" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">3</text>
 <path d="M258 214 L258 234" fill="none" stroke="#6b7280" stroke-width="1.8" marker-end="url(#a6b7280)"/>
@@ -26,14 +26,14 @@
 <text x="28" y="359" font-size="13" fill="#ffffff" font-weight="700" text-anchor="middle" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">4</text>
 <path d="M258 300 L258 320" fill="none" stroke="#6b7280" stroke-width="1.8" marker-end="url(#a6b7280)"/>
 <rect x="48" y="408" width="420" height="64" rx="10" fill="#fdf0e4" stroke="#d9822b" stroke-width="1.6"/>
-<text x="62" y="435.255" font-size="15" fill="#9a5212" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">guest に配る</text>
-<text x="62" y="454.105" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">guest のスタックに rt_sigframe (guest のレジスタだけ)</text>
+<text x="62" y="435.255" font-size="15" fill="#9a5212" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">アプリに配る</text>
+<text x="62" y="454.105" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">アプリのスタックに rt_sigframe (VM の中のレジスタだけ)</text>
 <circle cx="28" cy="440" r="11" fill="#374151"/>
 <text x="28" y="445" font-size="13" fill="#ffffff" font-weight="700" text-anchor="middle" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">5</text>
 <path d="M258 386 L258 406" fill="none" stroke="#6b7280" stroke-width="1.8" marker-end="url(#a6b7280)"/>
 <rect x="48" y="494" width="420" height="64" rx="10" fill="#e8f1fd" stroke="#2f6fd1" stroke-width="1.6"/>
-<text x="62" y="521.255" font-size="15" fill="#1d4f9e" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">guest でハンドラを実行</text>
-<text x="62" y="540.105" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">rt_sigreturn もモジュールがエミュレート</text>
+<text x="62" y="521.255" font-size="15" fill="#1d4f9e" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">VM の中でハンドラを実行</text>
+<text x="62" y="540.105" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">rt_sigreturn も pv.ko がエミュレート</text>
 <circle cx="28" cy="526" r="11" fill="#374151"/>
 <text x="28" y="531" font-size="13" fill="#ffffff" font-weight="700" text-anchor="middle" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">6</text>
 <path d="M258 472 L258 492" fill="none" stroke="#6b7280" stroke-width="1.8" marker-end="url(#a6b7280)"/>
@@ -47,20 +47,20 @@
 <text x="506" y="184" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'SFMono-Regular',Menlo,Consolas,'Noto Sans Mono CJK JP',monospace" xml:space="preserve">syscall           # RESUME</text>
 <text x="506" y="206" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'SFMono-Regular',Menlo,Consolas,'Noto Sans Mono CJK JP',monospace" xml:space="preserve">test %rax, %rax</text>
 <text x="506" y="228" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'SFMono-Regular',Menlo,Consolas,'Noto Sans Mono CJK JP',monospace" xml:space="preserve">js   9f</text>
-<text x="506" y="250" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'SFMono-Regular',Menlo,Consolas,'Noto Sans Mono CJK JP',monospace" xml:space="preserve">syscall           # guest の分</text>
+<text x="506" y="250" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'SFMono-Regular',Menlo,Consolas,'Noto Sans Mono CJK JP',monospace" xml:space="preserve">syscall           # アプリの分</text>
 <text x="506" y="272" font-size="13" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'SFMono-Regular',Menlo,Consolas,'Noto Sans Mono CJK JP',monospace" xml:space="preserve">mov  %rax, %rdx</text>
 <rect x="492" y="304" width="16" height="16" rx="3" fill="#fde68a"/>
 <rect x="492" y="360" width="16" height="16" rx="3" fill="#fecaca"/>
 <text x="516" y="317" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">まだ発行していない</text>
 <text x="516" y="339" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">→ 取り消して RESUME へ</text>
 <text x="516" y="373" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">syscall の途中で止まった</text>
-<text x="516" y="395" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">→ -ERESTART* はモジュールへ。</text>
+<text x="516" y="395" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">→ -ERESTART* は pv.ko へ。</text>
 <text x="516" y="417" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">   EINTR か再実行かを決める</text>
 <rect x="492" y="448" width="286" height="168" rx="10" fill="#fafafa" stroke="#d1d5db" stroke-width="1.6"/>
 <text x="506" y="474" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">ハンドラのないシグナル</text>
 <text x="506" y="498" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">  → そのシグナルだけ外して</text>
-<text x="506" y="522" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">     カーネルに任せる</text>
+<text x="506" y="522" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">     Linux に任せる</text>
 <text x="506" y="546" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">XoM 違反は捕まえさせない</text>
-<text x="506" y="570" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">万一カーネルが配っても</text>
+<text x="506" y="570" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">万一 Linux が配っても</text>
 <text x="506" y="594" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">  rsp = 0 で終了するだけ</text>
 </svg>

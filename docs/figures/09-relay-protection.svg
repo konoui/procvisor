@@ -21,13 +21,13 @@
 <text x="352" y="156" font-size="14" fill="#6b7280" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">止めるもの</text>
 <text x="574" y="156" font-size="14" fill="#6b7280" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">結果</text>
 <rect x="24" y="168" width="316" height="42" rx="10" fill="#ffffff" stroke="#9ca3af" stroke-width="1.6"/>
-<text x="38" y="194.04" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">guest から直接書く</text>
+<text x="38" y="194.04" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">アプリが直接書く</text>
 <rect x="352" y="168" width="210" height="42" rx="10" fill="#e8f1fd" stroke="#2f6fd1" stroke-width="1.6"/>
-<text x="457" y="193.68" font-size="13" fill="#1f2937" font-weight="400" text-anchor="middle" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">EPT (ホストの権限を写す)</text>
+<text x="457" y="193.68" font-size="13" fill="#1f2937" font-weight="400" text-anchor="middle" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">EPT (Linux 側の権限を写す)</text>
 <rect x="574" y="168" width="202" height="42" rx="10" fill="#fdecec" stroke="#d64545" stroke-width="1.6"/>
 <text x="675" y="194.04" font-size="14" fill="#1f2937" font-weight="400" text-anchor="middle" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">EPT violation で終了</text>
 <rect x="24" y="218" width="316" height="42" rx="10" fill="#ffffff" stroke="#9ca3af" stroke-width="1.6"/>
-<text x="38" y="244.04" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">read(2)・process_vm_writev で書かせる</text>
+<text x="38" y="244.04" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">read(2) などで Linux に書かせる</text>
 <rect x="352" y="218" width="210" height="42" rx="10" fill="#f1f2f5" stroke="#6b7280" stroke-width="1.6"/>
 <text x="457" y="243.68" font-size="13" fill="#1f2937" font-weight="400" text-anchor="middle" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">ページが書き込み不可</text>
 <rect x="574" y="218" width="202" height="42" rx="10" fill="#e7f6ec" stroke="#2e8b57" stroke-width="1.6"/>
@@ -71,6 +71,6 @@
 <rect x="24" y="584" width="752" height="112" rx="10" fill="#fafafa" stroke="#d1d5db" stroke-width="1.6"/>
 <text x="40" y="612" font-size="16" fill="#1f2937" font-weight="700" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">書き換える相手がそもそも少ない</text>
 <text x="40" y="640" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">・ループはスタックも変数も使わない (rsp = 0、状態は rbx = fd と rdx = 結果だけ)</text>
-<text x="40" y="664" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">・guest が書けるメモリに、ホスト側の状態は何も置かない</text>
+<text x="40" y="664" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">・アプリが書けるメモリに、VM の外の状態は何も置かない</text>
 <text x="40" y="688" font-size="14" fill="#1f2937" font-weight="400" text-anchor="start" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Noto Sans CJK JP',sans-serif" xml:space="preserve">→ syscall のポインタ引数は検査しなくてよい (最初は PKU で守っていたが、使わない形にした)</text>
 </svg>

@@ -104,7 +104,7 @@ def overview():
     s.raw('<line x1="400" y1="62" x2="400" y2="500" stroke="%s" stroke-dasharray="4 4"/>' % LINE)
 
     # Dune
-    s.region(36, 112, 338, 170, "guest", "VMX non-root")
+    s.region(36, 112, 338, 170, "guest", "VM の中 (VMX non-root)")
     s.box(52, 140, 306, 50, "plain", "ring 3 (任意)", ["閉じ込めたいコード"], dashed=True, size=14)
     s.box(52, 200, 306, 68, "guest", "ring 0: アプリ + libdune", ["ページテーブル・例外を直接使う"],
           size=14)
@@ -114,10 +114,10 @@ def overview():
     s.box(36, 404, 338, 40, "kernel", "Linux カーネル")
 
     # procvisor
-    s.region(426, 112, 222, 170, "guest", "VMX non-root")
+    s.region(426, 112, 222, 170, "guest", "VM の中 (VMX non-root)")
     s.box(440, 140, 194, 64, "guest", "ring 3: アプリ + libc", ["再コンパイル不要"], size=14)
     s.box(440, 214, 194, 54, "plain", "ring 0: 空", ["表はモジュールが用意"], dashed=True, size=14)
-    s.box(660, 112, 106, 170, "host", "host ring 3", ["中継ループ", "r-x 1 ページ", "mseal 済み", "rsp = 0"],
+    s.box(660, 112, 106, 170, "host", "VM の外", ["中継ループ", "r-x 1 ページ", "mseal 済み", "rsp = 0"],
           size=13, tsize=14)
     s.box(426, 330, 222, 62, "module", "pv.ko (VMX root)", ["syscall ごとに判断"], size=14)
     s.box(426, 404, 340, 40, "kernel", "Linux カーネル")
@@ -128,11 +128,11 @@ def overview():
     s.arrow([(744, 282), (744, 402)], INK)
     s.num(762, 368, 3)
     s.lines(426, 466, ["① SYSCALL は #UD で VM exit", "② 中継する syscall を返す",
-                       "③ ホストの普通の syscall として実行"], 13, MUTED, 17)
+                       "③ 中継ループが普通の syscall として実行"], 13, MUTED, 17)
 
     # the differences, side by side
-    rows = [("アプリの特権", "guest の ring 0", "guest の ring 3 のまま"),
-            ("syscall", "VMCALL → dune.ko が実行", "pv.ko が判断 → ホストで実行"),
+    rows = [("アプリの特権", "VM の中の ring 0", "VM の中の ring 3 のまま"),
+            ("syscall", "VMCALL → dune.ko が実行", "pv.ko が判断、VM の外で実行"),
             ("ページテーブル", "アプリが管理", "モジュールが固定で用意"),
             ("ねらい", "特権機能をアプリに渡す", "コードを読めなくする (XoM)")]
     for i, (what, dune, pv) in enumerate(rows):
@@ -146,11 +146,11 @@ def overview():
 
 
 def relay():
-    s = Svg(720, "syscall の中継: 判断はカーネル、実行はホストのユーザー空間")
-    lanes = [(110, "guest", "アプリ", "VMX non-root, ring 3"),
-             (305, "module", "pv.ko", "VMX root"),
-             (500, "host", "中継ループ", "host ring 3"),
-             (690, "kernel", "Linux", "カーネル")]
+    s = Svg(720, "syscall の中継: 判断は pv.ko、実行は VM の外の中継ループ")
+    lanes = [(110, "guest", "アプリ", "VM の中 (ring 3)"),
+             (305, "module", "pv.ko", "カーネルモジュール"),
+             (500, "host", "中継ループ", "VM の外 (ring 3)"),
+             (690, "kernel", "Linux", "普通のカーネル")]
     for x, kind, name, sub in lanes:
         s.box(x - 82, 62, 164, 54, kind, name, [sub], size=13, tsize=16)
         s.raw('<line x1="%d" y1="116" x2="%d" y2="488" stroke="%s" stroke-width="1.5" '
@@ -165,21 +165,21 @@ def relay():
 
     s.text(24, 530, "中継ループ (runtime/start.S)", 15, weight=700)
     code = ["1: mov  $__NR_ioctl, %eax", "   mov  %ebx, %edi       # vCPU の fd",
-            "   mov  $RESUME, %esi", "   syscall              # guest を実行",
-            "   test %rax, %rax", "   js   9f", "   syscall              # guest の syscall",
+            "   mov  $RESUME, %esi", "   syscall              # アプリを実行",
+            "   test %rax, %rax", "   js   9f", "   syscall              # アプリの syscall",
             "   mov  %rax, %rdx", "   jmp  1b"]
     s.box(24, 542, 392, 162, "note", rx=8)
     s.lines(38, 564, code, 13, INK, 17, mono=True)
     s.text(440, 530, "このループが守られる理由", 15, weight=700)
     s.lines(440, 566, ["・r-x + mseal: 書き換えも移動もできない", "・スタックなし (rsp = 0)",
                        "・状態はレジスタだけ", "・pv-run 本体は起動後に unmap",
-                       "・ポインタ引数は検査不要", "  (カーネルはプロセスの権限で書く)"], 15, gap=24)
+                       "・ポインタ引数は検査不要", "  (Linux はアプリと同じ権限で書く)"], 15, gap=24)
     s.save("02-syscall-relay.svg")
 
 
 def xom():
     s = Svg(610, "execute-only memory: 同じページの 3 つの見え方 (--xom=enforce)")
-    cols = [(180, "guest から (EPT)", "guest"), (385, "ホストのページテーブル", "kernel"),
+    cols = [(180, "アプリから (EPT)", "guest"), (385, "Linux のページテーブル", "kernel"),
             (590, "pv.ko", "module")]
     for x, name, kind in cols:
         s.box(x, 66, 190, 40, kind, name, tsize=15)
@@ -193,8 +193,8 @@ def xom():
             s.box(x, y, 190, 48, kind, None, [txt], tsize=15)
 
     s.text(24, 280, "コードを読もうとすると", 17, weight=700)
-    tries = [("guest で mov などを使って読む", "EPT violation で必ず終了", "ハンドラでも捕まえさせない"),
-             ("write(2) でカーネルに読ませる", "EFAULT", "ホストでは PROT_NONE"),
+    tries = [("アプリが mov などで読む", "EPT violation で必ず終了", "ハンドラでも捕まえさせない"),
+             ("write(2) で Linux に読ませる", "EFAULT", "Linux 側では PROT_NONE"),
              ("/proc/self/mem を開く", "open を拒否", "kprobe で mem_open を止める"),
              ("mprotect(PROT_READ | PROT_EXEC)", "execute-only のまま", "PROT_READ は効かない")]
     for i, (what, res, why) in enumerate(tries):
@@ -207,16 +207,16 @@ def xom():
 
 
 def address():
-    s = Svg(600, "アドレス変換: guest の表は固定、EPT は必要な分だけ")
-    chain = [("guest VA", "47 bit", "guest"), ("guest の表", "固定", "module"),
-             ("GPA", "46 bit", "guest"), ("EPT", "あとから張る", "module"),
-             ("物理アドレス", "ホスト", "kernel")]
+    s = Svg(600, "アドレス変換: VM 用の表は固定、EPT は必要な分だけ")
+    chain = [("アプリの VA", "47 bit", "guest"), ("VM 用の表", "固定", "module"),
+             ("VM の物理", "GPA, 46 bit", "guest"), ("EPT", "あとから張る", "module"),
+             ("物理アドレス", "実メモリ", "kernel")]
     for i, (name, sub, kind) in enumerate(chain):
         x = 24 + i * 152
         s.box(x, 70, 120, 56, kind, name, [sub], size=13, tsize=15)
         if i:
             s.arrow([(x - 30, 98), (x - 2, 98)], INK)
-    s.lines(176, 152, ["モジュールが作る", "1 GiB ページ", "guest からは見えない"], 13, MUTED, 18,
+    s.lines(176, 152, ["pv.ko が作る", "1 GiB ページ", "アプリからは見えない"], 13, MUTED, 18,
             anchor="middle")
     s.lines(480, 152, ["最初は空", "フォールトで", "VMA どおりの権限"], 13, MUTED, 18, anchor="middle")
 
@@ -242,27 +242,27 @@ def address():
         s.raw('<path d="M%d 282 L%d 350 L%d 350 L%d 282 z" fill="#9ca3af" fill-opacity="0.15" '
               'stroke="#9ca3af" stroke-dasharray="3 3"/>' % (vx, gx, gx + gw, vx + vw))
     s.text(60, 398, "割り当て順: 低位 → バイナリ・ヒープ → スタック → 残りはすべて mmap 領域", 13, MUTED)
-    s.lines(440, 362, ["右端の 1 スロットは内部用", "(guest の表を置く)"], 13, MUTED, 18)
+    s.lines(440, 362, ["右端の 1 スロットは内部用", "(VM 用の表を置く)"], 13, MUTED, 18)
 
     s.box(24, 430, 366, 146, "note", rx=10)
     s.text(40, 458, "EPT violation のとき", 16, weight=700)
     s.lines(40, 488, ["1. find_vma で権限を確かめる", "2. get_user_pages でページを得る",
                       "3. 途中で変化がなければ EPT に張る"], 14, gap=26)
     s.box(410, 430, 366, 146, "note", rx=10)
-    s.text(426, 458, "ホストがページを動かす・捨てるとき", 16, weight=700)
+    s.text(426, 458, "Linux がページを動かす・捨てるとき", 16, weight=700)
     s.lines(426, 488, ["1. mmu_notifier で知る", "2. EPT のエントリを消す",
                        "3. 使った全 CPU で INVEPT (ページは pin しない)"], 14, gap=26)
     s.save("05-address-translation.svg")
 
 
 def signals():
-    s = Svg(650, "シグナル: カーネルには配らせず、モジュールが guest に配る")
-    steps = [("kill(pid, SIGUSR1)", "ホストでは常にブロック (SIGKILL などを除く)、溜まるだけ", "kernel"),
-             ("到着を知る", "signalfd と同じ待ち行列 (signalfd_wqh)", "module"),
-             ("スレッドを起こす", "task_work (TWA_SIGNAL) で syscall や guest から抜けさせる", "module"),
+    s = Svg(650, "シグナル: Linux には配らせず、pv.ko がアプリに配る")
+    steps = [("kill(pid, SIGUSR1)", "Linux 側では常にブロック (SIGKILL などを除く)、溜まるだけ", "kernel"),
+             ("到着を知る", "pv.ko は signalfd と同じ待ち行列で知る", "module"),
+             ("スレッドを起こす", "task_work (TWA_SIGNAL) で syscall や VM から抜けさせる", "module"),
              ("どこで止まったか見る", "中継ループの位置で、取り消すか結果を残すか決める", "module"),
-             ("guest に配る", "guest のスタックに rt_sigframe (guest のレジスタだけ)", "module"),
-             ("guest でハンドラを実行", "rt_sigreturn もモジュールがエミュレート", "guest")]
+             ("アプリに配る", "アプリのスタックに rt_sigframe (VM の中のレジスタだけ)", "module"),
+             ("VM の中でハンドラを実行", "rt_sigreturn も pv.ko がエミュレート", "guest")]
     for i, (title, body, kind) in enumerate(steps):
         y = 64 + i * 86
         s.box(48, y, 420, 64, kind, title, [body], center=False, size=13, tsize=15)
@@ -273,7 +273,7 @@ def signals():
     s.text(492, 82, "④ 中継ループのどこにいたか", 15, weight=700)
     s.box(492, 96, 286, 196, "note", rx=8)
     code = ["mov  $__NR_ioctl, %eax", "mov  %ebx, %edi", "mov  $RESUME, %esi",
-            "syscall           # RESUME", "test %rax, %rax", "js   9f", "syscall           # guest の分",
+            "syscall           # RESUME", "test %rax, %rax", "js   9f", "syscall           # アプリの分",
             "mov  %rax, %rdx"]
     s.raw('<rect x="498" y="191" width="274" height="66" rx="5" fill="#fde68a" fill-opacity="0.55"/>')
     s.raw('<rect x="498" y="259" width="274" height="22" rx="5" fill="#fecaca" fill-opacity="0.7"/>')
@@ -281,11 +281,11 @@ def signals():
     s.raw('<rect x="492" y="304" width="16" height="16" rx="3" fill="#fde68a"/>')
     s.raw('<rect x="492" y="360" width="16" height="16" rx="3" fill="#fecaca"/>')
     s.lines(516, 317, ["まだ発行していない", "→ 取り消して RESUME へ"], 14, gap=22)
-    s.lines(516, 373, ["syscall の途中で止まった", "→ -ERESTART* はモジュールへ。",
+    s.lines(516, 373, ["syscall の途中で止まった", "→ -ERESTART* は pv.ko へ。",
                        "   EINTR か再実行かを決める"], 14, gap=22)
     s.box(492, 448, 286, 168, "note", rx=10)
-    s.lines(506, 474, ["ハンドラのないシグナル", "  → そのシグナルだけ外して", "     カーネルに任せる",
-                       "XoM 違反は捕まえさせない", "万一カーネルが配っても", "  rsp = 0 で終了するだけ"],
+    s.lines(506, 474, ["ハンドラのないシグナル", "  → そのシグナルだけ外して", "     Linux に任せる",
+                       "XoM 違反は捕まえさせない", "万一 Linux が配っても", "  rsp = 0 で終了するだけ"],
             14, gap=24)
     s.save("06-signals.svg")
 
@@ -293,19 +293,19 @@ def signals():
 def processes():
     s = Svg(640, "fork・exec・スレッド: 子もスレッドも VM の中で続ける")
     cols = [(18, "fork", [
-        ("guest: fork()", [], "guest"),
+        ("アプリ: fork()", [], "guest"),
         ("状態を取っておく", ["レジスタ・FPU・XoM の範囲・", "ハンドラを id 付きで保存"], "module"),
-        ("ホストで clone", ["子は中継ループから始まる"], "host"),
+        ("中継ループが clone", ["子は中継ループから始まる"], "host"),
         ("子の最初の RESUME", ["mm が違う → 新しい VM と", "vCPU を id から作る"], "module"),
-        ("guest は 0 を受け取る", [], "guest")]),
+        ("アプリは 0 を受け取る", [], "guest")]),
         (278, "exec", [
-        ("guest: execve(prog)", [], "guest"),
-        ("カーネルの binfmt", ["pv.ko の handler が最初に", "呼ばれる"], "module"),
+        ("アプリ: execve(prog)", [], "guest"),
+        ("Linux の binfmt", ["pv.ko の handler が最初に", "呼ばれる"], "module"),
         ("代わりに pv-run を起動", ["--xom=… --sigmask=…", "--exec prog 引数…"], "host"),
         ("prog は新しい VM で動く", [], "guest")]),
         (538, "スレッド", [
-        ("guest: pthread_create", ["clone(CLONE_THREAD …)"], "guest"),
-        ("ホストで clone", ["中継ループから始まる"], "host"),
+        ("アプリ: pthread_create", ["clone(CLONE_THREAD …)"], "guest"),
+        ("中継ループが clone", ["中継ループから始まる"], "host"),
         ("自分の vCPU を作る", ["VM・XoM・ハンドラは共有"], "module")])]
     for x, name, steps in cols:
         s.text(x + 122, 76, name, 18, weight=700, anchor="middle")
@@ -316,7 +316,7 @@ def processes():
                 s.arrow([(x + 122, y - 16), (x + 122, y - 2)], MUTED)
             s.box(x, y, 244, h, kind, title, body, size=13, tsize=15)
             y += h + 18
-    s.box(278, 470, 244, 72, "note", None, ["置き換えはカーネルの中:", "guest は口出しできない"], size=14)
+    s.box(278, 470, 244, 72, "note", None, ["置き換えは Linux の中:", "アプリは口出しできない"], size=14)
     s.box(538, 340, 244, 160, "note", rx=10)
     s.text(552, 366, "同時に動くための対策", 15, weight=700)
     s.lines(552, 394, ["・/proc/self/mem は", "  open の時点で拒否", "・mmap などは 1 つずつ",
@@ -360,8 +360,8 @@ def protect():
     s.text(24, 156, "書き換えの経路", 14, MUTED, 700)
     s.text(352, 156, "止めるもの", 14, MUTED, 700)
     s.text(574, 156, "結果", 14, MUTED, 700)
-    rows = [("guest から直接書く", "EPT (ホストの権限を写す)", "guest", "EPT violation で終了"),
-            ("read(2)・process_vm_writev で書かせる", "ページが書き込み不可", "kernel", "EFAULT"),
+    rows = [("アプリが直接書く", "EPT (Linux 側の権限を写す)", "guest", "EPT violation で終了"),
+            ("read(2) などで Linux に書かせる", "ページが書き込み不可", "kernel", "EFAULT"),
             ("mprotect・munmap・mremap", "mseal", "host", "EPERM"),
             ("mmap で上書き・madvise で捨てる", "mseal", "host", "EPERM"),
             ("/proc/self/mem に書く", "pv.ko (open を拒否)", "module", "EACCES"),
@@ -377,7 +377,7 @@ def protect():
     s.box(24, 584, 752, 112, "note", rx=10)
     s.text(40, 612, "書き換える相手がそもそも少ない", 16, weight=700)
     s.lines(40, 640, ["・ループはスタックも変数も使わない (rsp = 0、状態は rbx = fd と rdx = 結果だけ)",
-                      "・guest が書けるメモリに、ホスト側の状態は何も置かない",
+                      "・アプリが書けるメモリに、VM の外の状態は何も置かない",
                       "→ syscall のポインタ引数は検査しなくてよい (最初は PKU で守っていたが、使わない形にした)"],
             14, gap=24)
     s.save("09-relay-protection.svg")
@@ -386,12 +386,12 @@ def protect():
 def xom_flow():
     s = Svg(720, "execute-only の作り方: mmap / mprotect を途中で書き換える")
     s.text(24, 66, "--xom=enforce のとき。起動時は pv-run が ELF の PT_LOAD から範囲を作り、以後は次の流れで更新する", 13, MUTED)
-    steps = [("guest: mmap / mprotect (R + X)", "PROT_READ | PROT_EXEC。ld.so の読み込みなど", "guest"),
+    steps = [("アプリ: mmap / mprotect (R + X)", "PROT_READ | PROT_EXEC。ld.so の読み込みなど", "guest"),
              ("pv.ko: 実行可で書き込み不可 → XoM にする", "範囲の更新は 1 つずつ (スレッドと競合しない)", "module"),
-             ("ホストには PROT_NONE で発行する", "カーネル経由 (write(2) など) では読めなくなる", "host"),
+             ("Linux には PROT_NONE で発行する", "Linux 経由 (write(2) など) では読めなくなる", "host"),
              ("成功したら範囲を記録する", "pv_vm.xo (maple tree) に保存し、古い EPT を消す", "module"),
-             ("guest が実行 → EPT violation", "FOLL_FORCE でページを取り、EPT に X だけで張る", "guest"),
-             ("guest が読む → 範囲内なので終了", "log モードは記録して 1 命令だけ読ませる (MTF)", "bad")]
+             ("アプリが実行 → EPT violation", "FOLL_FORCE でページを取り、EPT に X だけで張る", "guest"),
+             ("アプリが読む → 範囲内なので終了", "log モードは記録して 1 命令だけ読ませる (MTF)", "bad")]
     for i, (title, body, kind) in enumerate(steps):
         y = 86 + i * 84
         s.box(48, y, 396, 62, kind, title, [body], center=False, size=13, tsize=15)
@@ -413,7 +413,7 @@ def xom_flow():
         y += h + 10
     s.box(24, 602, 752, 96, "note", rx=10)
     s.text(40, 630, "使うのは 2 つだけ (PKU は使わない)", 16, weight=700)
-    s.lines(40, 658, ["・guest の命令から: EPT を実行のみにする", "・カーネル経由から: ホストのマッピングを PROT_NONE にする"],
+    s.lines(40, 658, ["・アプリの命令から: EPT を実行のみにする", "・Linux 経由から: Linux 側のマッピングを PROT_NONE にする"],
             14, gap=24)
     s.save("04-execute-only-mapping.svg")
 
