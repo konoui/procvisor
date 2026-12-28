@@ -1,291 +1,268 @@
 # procvisor 設計メモ
 
-## 目的
+コードを読むとき、直すときのためのメモ。仕組みの説明は
+[ブログ](https://blog.konoui.dev/post/procvisor/) にあるので、ここには決めたことと理由、制約を書く。
 
-1 つの Linux プロセスだけを VMX non-root で動かし、そのプロセス専用の EPT で
-コードページを execute-only にする (Readactor 型 XoM)。ホストの他のプロセスには影響させない。
+## 目的と範囲
 
-## 守る範囲
+1 つのプロセスだけを VMX non-root で動かし、そのプロセス専用の EPT でコードを execute-only にする (XoM)。
+ホストの他のプロセスには影響させない。
 
-- 対象は「正規のプログラムだが脆弱性がある」プロセス。最初から悪意のあるコードを閉じ込める
-  汎用サンドボックスは目標にしない (syscall の全面的な制限が必要で、別の規模になる)。
-- 対応できない経路は拒否する。VM の外で動き出す経路は、継承を実装するまで -ENOSYS (fork / exec とスレッドは実装済み)。
+- 守るのは、脆弱性があるかもしれない普通のプログラム。悪意のあるプログラムを閉じ込めるサンドボックスではない。
+- 正しく動かせない操作や、VM の外で動き出す経路は、黙って通さずに拒否する。
 
-## 全体像 (M4 時点)
+## 構成
 
 ```
 対象プロセス
-  [guest ring 3] アプリのコード + libc (VA はプロセスと同じ)
+  [guest ring 3] アプリと libc (仮想アドレスは VM の外と同じ)
       SYSCALL -> #UD (EFER.SCE=0) -> VM exit
-  [host ring 3] libpv (tools/libpv.c): syscall を代わりに実行して RUN に戻る
--------------------------------------------- ioctl(PV_IOC_RUN)
-pv.ko = kvm-intel.ko (host, VMX root)
-  per-CPU VMXON
-  pv_vm   (mm ごと、pv_vm.c)        : EPT、guest ページテーブル、スロット、mmu_notifier
-  pv_vcpu (スレッドごと、pv_vcpu.c) : VMCS、VPID、レジスタ、FPU 状態
-  guest ページテーブル: モジュールが作る静的な表 (1 GiB ページ)。guest からは見えない
-  EPT: 空で始め、EPT violation でマップ (VMA の権限どおり)。ページは pin せず mmu_notifier で追従
-Linux カーネル (そのまま)
+  [host ring 3]  中継ループ (runtime/start.S、1 ページ、mseal 済み)
+-------------------------------------------- ioctl(PV_IOC_RESUME)
+pv.ko (ファイル名は kvm-intel.ko)
+  CPU ごと      : VMXON、動かした VMCS の一覧
+  pv_vm         : プロセス (mm) ごと。EPT、guest のページテーブル、XoM の範囲、シグナルハンドラ
+  pv_vcpu       : スレッドごと。VMCS、レジスタ、FPU の状態、シグナルマスク
+Linux (変更なし)
 ```
 
-### M3 で決めたこと
+| ファイル | 内容 |
+|---|---|
+| `kmod/pv_vmx.c`, `pv_vmcs.c` | VMXON/VMXOFF、VMCS の移動、INVEPT、VMCS の共通の設定 |
+| `kmod/pv_vm.c`, `pv_ept.c` | アドレスの対応付け、EPT、mmu_notifier、XoM の範囲 |
+| `kmod/pv_vcpu.c`, `pv_vmenter.S` | VM entry と exit、レジスタ、例外 |
+| `kmod/pv_relay.c` | システムコールごとの扱い |
+| `kmod/pv_proc.c` | fork、スレッド、exec、`/proc/<pid>/mem` の拒否 |
+| `kmod/pv_signal.c` | シグナル |
+| `kmod/pv_xom.c` | `--xom=log` の記録 |
+| `kmod/pv_loop.h` | モジュールと中継ループの間の約束 (オフセット、レジスタ) |
+| `runtime/` | `pv-run`。`load.c` は ELF の読み込み、`shuffle.c` は関数の並べ替え |
+| `kmod/pv_testrun.c`, `tools/libpv.c` | テスト用 |
 
-| 項目 | 決定 | 理由 |
+fd は `/dev/procvisor` → VM (`PV_IOC_CREATE_VM`) → vCPU (`PV_IOC_CREATE_VCPU`) の順に作る。
+vCPU が VM の参照を持つので、VM の fd は先に閉じてよい。どちらも、作ったプロセスと同じ mm からしか使えない。
+
+vCPU の動かし方は 2 つある。`pv-run` は `PV_IOC_START` と `PV_IOC_RESUME` を使い、レジスタと
+システムコールの方針をモジュールが持つ。`PV_IOC_RUN` はどちらも呼び出し側に任せるもので、
+`libpv` を使うテスト (`m3`、`m4`、`smp`) だけが使う。
+
+## VM の中
+
+- アプリは guest ring 3 で動かし、guest ring 0 には何も置かない。特権命令は VM の外と同じく #GP になるので、
+  モジュール側の止め忘れが穴になりにくい。GDT、IDT、TSS も guest のメモリにはない。
+- TR limit は 0 にする。残すと、ring 3 の I/O 命令が、アドレス 0 付近のプロセスのメモリを TSS として読む。
+- guest の FS/GS ベースは `WRFSBASE` / `WRGSBASE` で exit なしに変わる。VM exit のたびに読むと、nested では
+  その分だけ exit が増えるので、使う直前 (fork、`arch_prctl` での取得など) に VMCS から読む。
+- ベクタレジスタは `fpu_swap_kvm_fpstate()` で切り替える。
+- VM exit で壊れるホストの状態 (GDT limit、DS/ES、DEBUGCTL、TSS limit、PKRU) は、ユーザー空間に戻る前に直す。
+- VMCS は最後に動いた CPU に残す。別の CPU で動かすときは、先に元の CPU で VMCLEAR する。
+
+## メモリ
+
+### アドレスの対応付け
+
+検証した CPU の GPA は 46 bit で、47 bit の仮想アドレスをそのまま GPA にはできない。
+仮想アドレスを 512 GiB ごとの区画に分け、VM を作るときに最大 127 個を選んで GPA に詰める。
+
+選ぶ順番は、低位 4 TiB、プログラムとヒープ、最初のスタック、`mmap_base` から下。
+選ばなかった区画に触れると #PF になり、アプリには `SIGSEGV` が届く。
+
+guest のページテーブルは、モジュールが 1 GiB ページで一度だけ作る。アプリの仮想アドレスには現れないので、
+書き換えられない。権限はすべて EPT で決める。
+
+### EPT と Linux の同期
+
+EPT は空から始め、EPT violation のたびに 4 KiB ずつ、VMA の権限に合わせて載せる。
+ページは pin せず、mmu_notifier で追従する。手順は KVM と同じ。
+
+| 場面 | 決めたこと | 理由 |
 |---|---|---|
-| guest ページテーブル | モジュールが静的に作る (VA → GPA を 1 GiB ページで固定)。表は EPT 経由でのみ見え、guest の VA 空間には置かない | ランタイム側でミラーする必要がなく、guest が書き換えられない。保護は EPT だけで行う |
-| GPA の割り当て | MAXPHYADDR=46 なので VA(47bit) をそのまま GPA にできない。512 GiB 単位のスロット 127 個を VM 作成時に配置 (低位 4TiB、バイナリ+ヒープ、スタック、mmap 領域を下へ) | Ubuntu は ASLR の幅が広く (PIE が 0x64.. など)、固定の窓では外れた |
-| syscall | guest は EFER.SCE=0。SYSCALL は #UD で exit し、RUN が user に戻る。libpv が実行して再入 | sys_call_table に触れない。シグナルや exit も素直に動く |
-| arch_prctl(FS/GS) | libpv がエミュレート (guest の FS/GS base だけ変える) | ホスト側スレッドの TLS を壊さない |
-| fork/clone | -ENOSYS | M3 ではスレッド/子プロセス非対応 |
-| CPU 移動 | VMCS は最後に動いた CPU に残す。別 CPU で動くときは旧 CPU で VMCLEAR (IPI) | KVM と同じ。CPU ごとに active な VMCS の一覧を持ち、offline / VMXOFF 時に VMCLEAR |
-| TLB | VMXON 直後に INVEPT/INVVPID (global)。EPT の差し替え時は、その EPTP を使った CPU に次回 entry 前に INVEPT。破棄時は IPI で INVEPT | 解放したページへの古い変換を残さない |
-| FPU | `fpu_alloc_guest_fpstate` / `fpu_swap_kvm_fpstate` / `switch_fpu_return` (KVM 用 export) | guest のベクタレジスタ状態をホスト側の C コードから守る |
-| VM exit で壊れるホスト状態 | GDT limit、DS/ES、DEBUGCTL、TSS limit、PKRU を RUN の終わりに戻す | |
-| guest の特権命令 | ring 3 なので CPU が #GP にする。VMCS の exit 設定 (MSR/IO/HLT など) も残す | 次節を参照 |
+| 無効化 | `invalidate_range_start` で leaf を消し、`mmu_lock` を持ったまま、INVEPT の IPI の完了を待つ | ロックの外で待つと、範囲の重なる別の無効化が「もう消えている」と見て、INVEPT が終わる前に戻ってしまう |
+| フォールトとの競合 | ページを調べる前に `mmu_seq` を読み、`mmu_lock` の中で確かめ直す。変わっていれば、載せずに guest を再実行する | 調べた後に解放されたページを載せない |
+| VM entry との競合 | entry 側は `ept_used` を立ててから、無効化側は leaf を消してからバリアを置く | IPI が届くか、新しい EPT を見るかのどちらかになる |
+| 書き込み権 | 書き込みとして調べたページか、Linux が既に書き込み可能にしているページにだけ付ける | COW を壊さない |
+| 権限だけが増える差し替え | フォールトした vCPU だけが INVEPT する | 他の CPU は、余分に 1 回フォールトするだけで済む |
+| `VM_PFNMAP` | `follow_pfnmap_start()` で PFN を取る。RAM は WB、それ以外は UC | XoM が無効なら、vDSO が VM の中で動く |
 
-### M3 時点の制約
+`tests/m4.sh` の競合テストは、INVEPT を外した場合と `mmu_seq` の確認を外した場合の両方で、失敗することを確かめてある。
 
-- スレッド、fork 非対応。シグナルハンドラはホスト側 (guest 外) で動く。
-- 選ばれたスロットの外の VA は #PF。
+## システムコールの中継
 
-### M4 で決めたこと (EPT の同期、KVM と同じ手順)
+`pv-run` はアプリを読み込み、中継ループを 1 ページにコピーして封印し、残りの自分を munmap して消える。
+中継ループは、`PV_IOC_RESUME` と、モジュールがレジスタに置いたシステムコールを、交互に呼ぶ。
 
-| 項目 | 決定 | 理由 |
-|---|---|---|
-| ページの参照 | EPT の leaf は参照を持たない (pin しない) | COW、ページ回収、THP の collapse を妨げない |
-| 無効化 | `invalidate_range_start` で範囲の leaf を消し、その EPTP を使った CPU に INVEPT の IPI を送り、`mmu_lock` を持ったまま完了を待つ | カーネルがページを変更・解放する前に、古い変換をなくす。ロックの外で待つと、範囲の重なる別の無効化が「もう消えている」と見て、INVEPT の完了前に戻ってしまう |
-| フォールトとの競合 | ページを調べる前に `mmu_seq` を読み、`mmu_lock` の中で再確認する。無効化が進行中か完了済みなら何も入れずに guest を再実行 | 調べた後に解放されたページを入れない |
-| entry との競合 | entry 側は `ept_used` を立ててからバリア、無効化側は leaf を消してからバリア | IPI が届くか、新しい EPT を見るかのどちらかになる |
-| 書き込み権 | 書き込みとして調べたページ、またはホスト側で既に書き込み可能なページだけ W を付ける | COW とファイルの dirty 管理を壊さない |
-| VM_PFNMAP | `follow_pfnmap_start` で PFN を取る。RAM は WB、それ以外は UC | vDSO (vvar) が guest 内で動き、`clock_gettime` に syscall が要らない |
-| PV_IOC_FLUSH | デバッグ用に残す。libpv は使わない | |
+- 中継ループはスタックも変数も使わず、rsp は 0。アプリが書けるメモリに状態を置かない。
+- ページは読み取りと実行だけで、`mseal` してある。`mprotect`、`munmap`、`mremap`、上書きの `mmap` は Linux が拒否する。
+- そのため、システムコールのポインタ引数は検査しない。Linux がページの権限に従って書く限り、中継ループは変わらない。
+- 権限を無視して書けるもの (`ptrace`、`/proc/<pid>/mem`) は拒否する。
 
-`tests/m4.sh` の競合テストは、INVEPT を外したモジュールと、再確認を外したモジュールの両方で
-失敗することを確認済み (検査として効いている)。
+以前は、中継する側を保護キー (PKU) で守っていた。PKU に頼らずに済むよう、今の形に作り直した。
 
-制約: EPT は 4 KiB 単位のみ。ホスト側が THP でも 1 ページずつフォールトする (nested で約 10 µs/ページ)。
-
-### 対象は ring 3、ランタイムは VM の外 (A 案)
-
-Dune は guest ring 0 をアプリ (またはサンドボックスの監視側) に使わせるが、procvisor は ring 0 の機能を
-guest に使わせないので、対象アプリを guest ring 3 で動かす。guest ring 0 では何も動かさない。
-
-- 特権命令はネイティブと同じく #GP になり、モジュール側の止め忘れが穴になりにくい。
-- SYSCALL (#UD) と VMCALL は ring 3 からも exit するので、出入りの仕組みは変わらない。
-- TR limit は 0。ring 3 の I/O 命令は TSS の I/O ビットマップを参照するため、limit を残すと
-  プロセス自身のメモリ (アドレス 0 付近) を TSS として読む。
-- 同じメモリ空間の host ring 3 に残るコードは ring 3 化だけでは守れない。守り方は「pv-run と syscall の中継」を参照。
-- 別案 (B): 監視側を guest ring 0 に置き、ページテーブルの U ビットで守る (Dune の sandbox と同じ)。
-  IDT / TSS / syscall 入口が必要になるので、XoM では採らない。対象アプリ側は変えずに後から移れる。
-
-### pv_vm と pv_vcpu の分離
-
-- fd は 2 段: `/dev/procvisor` → VM fd (`CREATE_VM`) → vCPU fd (`CREATE_VCPU`)。vCPU は VM の参照を持つので、
-  VM fd を先に閉じてもよい。どちらも作成者と同じ mm のタスクからしか使えない (fork した子では EPERM)。
-- EPT テーブルの確保はロックなし。0 埋めしたページを cmpxchg で公開し、負けた側は解放する。
-- 権限が増えるだけの差し替えは、フォールトした vCPU が次の entry 前に INVEPT する。他の CPU は最悪でも
-  1 回余分にフォールトするだけ。ページが変わる、または権限が減る差し替えは、全 CPU に IPI で INVEPT する。
-- guest が作るスレッドも vCPU を 1 つずつ持つ (後述の「スレッド」)。
-
-### pv-run と syscall の中継 (runtime/, kmod/pv_relay.c)
-
-`pv-run` は対象プログラムを読み込むだけのローダー。guest の初期レジスタをモジュールに渡したら、
-自分自身を munmap して消える。ホスト側に残るのは 1 ページの中継ループだけ (`runtime/start.S` の `rt_loop`)。
-
-```
-ループ: ioctl(PV_IOC_RESUME, 前回の結果)   guest を syscall まで実行。モジュールが番号と引数をレジスタに置いて戻る
-        syscall                            guest の syscall をそのまま実行
-```
-
-- guest のレジスタと syscall の方針はモジュールが持つ。ループの状態はレジスタだけで、スタックも変数も使わない。
-- ループのページは読み取りと実行のみで、`mseal` 済み。カーネル経由でも書き換えられず、
-  munmap / mprotect / mremap / 上書き mmap もカーネルが EPERM で拒否する。
-- したがって syscall のポインタ引数は検査しない。構造体の中のポインタでも、検査後の書き換えでも結果は同じ。
-
-経緯: 最初はランタイムをホスト側に置き、保護キー (PKU) で守った。PKU に依存したくないので作り直した。
-Dune の sandbox は syscall ごとに引数を検査するが、`ioctl` や一覧にない syscall に漏れがあるため採らない。
-
-`pv_relay.c` で拒否、または自前で処理するもの:
+そのまま中継しないものは次のとおり。
 
 | 対象 | 扱い | 理由 |
 |---|---|---|
-| スレッド (`CLONE_VM | CLONE_THREAD`) | 新しい vCPU で続ける (後の節) | 同上 |
-| pthread 以外の共有 (`CLONE_FILES` だけ、スレッドでない `CLONE_VM` など) | ENOSYS | 対象のコードが VM の外で動く |
-| シグナル関係 (`sigaction`、`sigprocmask`、`sigreturn`、`sigaltstack`、`ppoll` などのマスク) | モジュールが処理する (後の節) | 同上 |
-| fork / exec | 中継し、子も VM に入れる (次の節) | 同上 |
-| 他プロセスへの `process_vm_readv/writev` | EPERM | VM に入る前の `pv-run` を書き換えられる |
-| `/proc/<pid>/mem` を開く | EACCES (カーネルの `mem_open` を kprobe で止める。リンク、dirfd、bind mount でも同じ) | ページの権限を無視して書ける |
-| `ptrace`、`io_uring` | ENOSYS | 同上、または open を検査できない |
-| procvisor の ioctl、vCPU fd の操作 | ENOTTY / EBADF | 自前の VM を作られる、vCPU を失う |
-| `arch_prctl(FS/GS)` | モジュールが guest の値だけ変える。guest は `WRFSBASE` / `WRGSBASE` で exit なしに変えられるので、使う直前 (取得、fork) に VMCS から読む | ホスト側スレッドに効いてしまう。毎回の exit で読むと、VM の中の VM では読むたびに exit が増える |
-| `rseq`、`userfaultfd`、`pkey_*`、`modify_ldt`、shadow stack | ENOSYS | guest では正しく動かない |
+| `fork`、`clone`、`execve` | 中継し、続きを VM に入れる (後述) | そのままでは VM の外で動く |
+| `clone3` | ENOSYS | glibc は `clone` を使い直す |
+| スレッドでも fork でもない共有 (`CLONE_FILES` だけなど) | ENOSYS | 対応していない |
+| シグナル関係、`ppoll` などのマスク | モジュールが処理する (後述) | そのままでは VM の外で動く |
+| `io_pgetevents` のマスク | ENOSYS | 対応していない |
+| `arch_prctl` | モジュールが guest の FS/GS ベースだけを変える | ホスト側のスレッドに効いてしまう |
+| `prctl` の `PR_SET_MM`、`PR_SET_SYSCALL_USER_DISPATCH` | EINVAL | 中継ループに影響する |
+| `ptrace`、`io_uring` | ENOSYS | 権限を無視して書ける、または `open` を見張れない |
+| `/proc/<pid>/mem` を開く | EACCES | 同上。`mem_open()` を kprobe で止めるので、リンクや bind mount を通しても同じ |
+| 他のプロセスへの `process_vm_readv` / `writev` | EPERM | VM に入る前の `pv-run` を書き換えられる |
+| procvisor の ioctl、vCPU の fd の操作 | ENOTTY / EBADF | 自前の VM を作られる、vCPU を失う |
+| `rseq`、`userfaultfd`、`pkey_*`、`modify_ldt`、`map_shadow_stack` | ENOSYS | VM の中では正しく動かない |
+| x32 ABI | ENOSYS | 対応していない |
+
+XoM が有効なときは、次も加わる。
+
+| 対象 | 扱い | 理由 |
+|---|---|---|
+| `mmap`、`mprotect`、`munmap`、`mremap`、`shmat`、fork | プロセスごとに 1 つずつ実行する | 実行してから範囲を記録するまでの間に、別のスレッドが割り込むとずれる |
+| `mmap`、`mprotect` で実行可能かつ書き込み不可 | 権限を `PROT_NONE` に書き換える | XoM の節を参照 |
+| コードとデータにまたがる `mremap` | EFAULT | Linux 6.17 から、複数のマッピングをまとめて動かせる |
+| `shmat` の `SHM_EXEC`、`SHM_REMAP` | EINVAL | 範囲を記録していない |
+
+## fork、スレッド、exec
+
+**fork**: 中継する直前に、レジスタ、FPU、XoM の範囲、シグナルの状態を控える。子は中継ループの中で生まれ、
+最初の `PV_IOC_RESUME` で mm が違うことから子と分かるので、自分の VM と vCPU を作る。
+どの控えを使うかは中継ループの r12 で渡す。ホスト側のレジスタなので、アプリからは変えられない。
+
+**スレッド**: 流れは fork と同じだが、mm が同じなので VM と vCPU の fd は共有し、vCPU だけを作る。
+どのスレッドの vCPU かは、モジュールが pid で引く。
+
+**exec**: 全プロセスの exec で最初に呼ばれる binfmt ハンドラを登録し、VM の中のプロセスの exec だけを
+`pv-run --exec` に差し替える。PID は変わらず、`#!` のスクリプトも動く。XoM の設定とシグナルマスクは引き継ぐ。
 
 制約:
-- 少なくとも Linux 6.14 以降が必要 (`exe_file_deny_write_access()` を使う。`mseal` は 6.10 以降)。root 権限が必要 (`/dev/procvisor`、`/proc/self/exe` の設定)。
-- スタックは自動で伸びないので、最初から `RLIMIT_STACK` (上限 64 MiB) の大きさで確保する。
-- `pv-run` に直接スクリプト (`#!`) は渡せない (VM 内からの exec なら動く)。
-- guest が落ちたときは、ネイティブと同じシグナルでプロセスを終え、理由を dmesg に出す。
 
-### fork と exec (kmod/pv_proc.c)
-
-VM 内のプログラムが起動したプロセスも、必ず VM 内で動く。どちらもカーネル側で強制し、プログラムからは迂回できない。
-
-- **fork:** 親が fork を中継する直前に、レジスタ、FPU、XoM の範囲を控える。子は中継ループの中で生まれ、
-  最初の `PV_IOC_RESUME` で mm が違うことから子と分かる。そこで自分の mm 用の VM と vCPU を作る。
-  どの控えかは中継ループの r12 (ホスト側のレジスタ) で渡すので、guest からは変えられない。
-- **exec:** モジュールが binfmt ハンドラを登録し、VM 内のプロセスの exec だけ `pv-run --exec` に差し替える。
-  スクリプトのインタプリタと同じ仕組みで、PID は変わらず、`#!` も動く。XoM の設定は引き継ぐ。
-
-制約:
-- `vfork` / `posix_spawn` はメモリを共有せず、コピーで代用する (親は待つ)。exec の失敗は、
-  `posix_spawn` の戻り値ではなく終了コード 127 で分かる。
-- `--shuffle` は exec 先に引き継がない。setuid は効かない。32 ビットのプログラムは EACCES。
+- `vfork` と `posix_spawn` はメモリを共有せず、コピーで代用する。親は待つ。exec の失敗は、`posix_spawn` の
+  戻り値ではなく終了コード 127 で分かる。
+- `--shuffle` は exec 先に引き継がない。setuid は効かない。32 bit のプログラムは EACCES になる。
 - root でなくなったプロセスは exec できない (`/dev/procvisor` を開けない)。
+- `CLONE_FS` のスレッド作成は、別のスレッドの exec 中に EAGAIN になる。VM の外でも同じだが、
+  vCPU を作る分だけ遅いので起きやすい。
 
-時間 (nested 上の参考値): fork 0.2 ms → 3.4 ms、fork + exec 0.5 ms → 5.7 ms。
+## シグナル
 
-### シグナル (kmod/pv_signal.c)
-
-カーネルにハンドラを呼ばせると VM の外で動き、中継ループのレジスタが対象の書けるメモリに保存される。
-そこで、ホスト側では**すべてのシグナルを常にブロック**し、カーネルには溜めるだけにさせる
-(ハンドラのあるものだけだと、ハンドラを登録したときに他のスレッドのマスクを変えられない)。
+Linux にハンドラを呼ばせると、ハンドラが VM の外で動き、中継ループのレジスタがアプリの書けるメモリに保存される。
+そこで、ホスト側のスレッドでは、ほぼすべてのシグナルを常にブロックする。ハンドラのあるものだけにすると、
+登録したときに他のスレッドのマスクを直せない。
 
 1. 到着は signalfd と同じ通知 (`sighand->signalfd_wqh`) で知る。
-2. `task_work_add(TWA_SIGNAL)` でホスト側スレッドを syscall や guest から抜けさせる。
-   ユーザー空間へ戻る直前に中継ループの位置を見て、まだ発行していない syscall は取り消し、
-   中断された syscall の結果はカーネルの再実行処理に渡さず、モジュールが EINTR か再実行かを決める。
-3. モジュールがシグナルを取り出し、guest のスタックに guest のレジスタだけを保存してハンドラを始める。
-   `rt_sigreturn` も guest のレジスタしか変えないので、フレームを偽造しても脱出には使えない。
+2. `task_work_add(TWA_SIGNAL)` で、スレッドをシステムコールや VM から抜けさせる。
+3. ユーザー空間に戻る直前に、中継ループの位置を見る。まだ呼んでいないシステムコールは取り消し、
+   中断されたものは、EINTR を返すか再実行するかをモジュールが決める。
+4. シグナルを取り出し、guest のレジスタだけを guest のスタックに保存して、VM の中でハンドラを始める。
 
-- ハンドラのないシグナルは、モジュールがそのシグナルだけブロックを外し、終了や停止をカーネルに任せる。
-  `SIGTTIN` / `SIGTTOU` は端末のコードがブロック状態を見るので、ハンドラがなければブロックしない。
-- 万一カーネルがハンドラを呼ぼうとしても、中継ループの rsp は 0 なのでプロセスが終了するだけ。
-- XoM 違反 (コードの読み取り) は `SIGSEGV` のハンドラがあっても必ず終了させる。生き残れると何度でも試せるため。
-- exec 先へのマスクは `pv-run --sigmask` で渡す (ホスト側のマスクにはハンドラの分が混ざっているため)。
-- 制約: `io_pgetevents` のマスク指定は ENOSYS。フォールト時の `si_code` は一部簡略。
+- `rt_sigreturn` も guest のレジスタしか変えないので、フレームを偽造しても VM の外には出られない。
+- ハンドラのないシグナルは、そのシグナルだけブロックを外し、終了や停止を Linux に任せる。
+- `SIGTTIN` と `SIGTTOU` は、端末のコードがブロックの状態を見るので、ハンドラがなければブロックしない。
+- Linux がハンドラを呼ぼうとしても、中継ループの rsp は 0 なので、プロセスが終了するだけで済む。
+- フォールト時の `si_code` は一部簡略にしている。
 
-### スレッド (kmod/pv_proc.c、pv_relay.c)
+## XoM
 
-`clone(CLONE_VM | CLONE_THREAD | ...)` は fork と同じく、guest の状態を取っておいてからホスト側で実行する。
-新しいスレッドは中継ループの中から始まり、最初の `PV_IOC_RESUME` で自分用の vCPU を作る。
-VM (EPT、XoM の範囲、シグナルハンドラ) と vCPU の fd は共有で、どのスレッドかはモジュールが pid で引く。
-
-同時に動くと成り立たなくなる前提を、それぞれ次のように直した。
-
-| 前提 | 対策 |
-|---|---|
-| `/proc/<pid>/mem` は開いた後で検査すれば間に合う | 開く前に拒否 (kprobe)。後からの検査だと、別スレッドが先に使える (外すとテストで 14 万回読めた) |
-| syscall と XoM の範囲の記録の間に割り込まれない | 対応付けを変える syscall (`mmap` など) と fork は、プロセスごとに 1 つずつ |
-| ハンドラ登録時にホスト側のマスクを直せる | 全シグナルを常にブロック (前節) |
-| exec の差し替えは VM に 1 つ | スレッドごとに持つ |
-
-- 終了させられている最中のスレッドは、ページの取得も命令の読み取りもできない。それを例外と取り違えず、そのまま終了させる。
-- `CLONE_FS` のスレッド作成は、別スレッドの exec 中に EAGAIN になる (ネイティブと同じ)。
-  vCPU を作る分だけスレッド作成が遅い (1 本あたり数百 µs) ので、ネイティブより表に出やすい。
-- 計測 (nested 上の参考値): `xz -T2` はネイティブ比 +12%。
-
-### XoM (`pv-run --xom=off|log|enforce`、既定は off)
-
-guest で「実行可能かつ書き込み不可」にした領域を、次の 2 つで読めなくする。
+`pv-run --xom=off|log|enforce` で選ぶ。既定は `off`。
 
 | 読む側 | 防ぎ方 |
 |---|---|
-| guest の命令 | EPT を実行のみにする。読むと EPT violation で VM から出る |
-| syscall で代わりに読むカーネル (`write(fd, code, n)` など) | ホスト側のマッピングを `PROT_NONE` にする。普通に EFAULT になる |
+| アプリの命令 | EPT を実行だけにする |
+| 代わりに読む Linux (`write(fd, code, n)` など) | ホスト側のマッピングを `PROT_NONE` にする。EFAULT になる |
 
-モジュールだけが `FOLL_FORCE` でページを取得して EPT に載せる。PKU は使わない。
-範囲は、起動時は `pv-run` が `PT_LOAD` から、以後は mmap / mprotect / munmap / mremap の中継時に更新する (`pv_vm.xo`)。
+EPT に載せるページは、モジュールが `FOLL_FORCE` を付けて `get_user_pages()` でもらう。
+範囲は `pv_vm.xo` に記録する。最初は `pv-run` が渡し、その後は中継するシステムコールから更新する。
 
-- `enforce`: 読み出しで SIGSEGV。dmesg に `exit 8` と命令、アドレスを出す。
-- `log`: その 1 命令だけ読み取りを許可し (Monitor Trap Flag)、`pvctl xomlog` で一覧にする。書き込みは止める。
-
-XoM が有効なとき、実行のみとして管理していないページ (RWX を除く) は実行できない。vDSO と中継ループは読めるが動かせない。
-vDSO は auxv から外すので、時刻取得は syscall になる。
-
-計測 (Ubuntu 24.04、2026-12-14、約 50 種類のプログラム):
-
-- 自分のコードを読むのは `libcrypto.so.3` だけだった。手書きアセンブリが定数表を `.text` に置くため。
-  影響: sha1 / sha2 / sha3 / aes / chacha20 / camellia / rsa / ec / ed25519、Python の hashlib と ssl、ssh-keygen。
-- 観測した読み出し先は、`libcrypto` の実行可能 820 ページ中 47 ページ。使った機能の分だけなので下限。
-- 時間は `--xom=off` と比べて最大 3% ほどの増加 (nested 上の参考値)。
+- `enforce`: 読むとプロセスを終了させる。生き残ると何度でも試せるので、`SIGSEGV` のハンドラは呼ばない。
+- `log`: Monitor Trap Flag で 1 命令だけ読ませ、`pvctl xomlog` で一覧にする。
+- XoM が有効なら、読めるコードは実行させない (書き込みと実行を両方許した領域を除く)。
+  vDSO と中継ループは読めるが、VM の中では動かせない。
+  `pv-run` が auxv から vDSO を外すので、時刻の取得は普通のシステムコールになる。
 
 守れないもの:
-- コードの中身は、同じファイルを open して読む、または読み取り専用で別に mmap すれば分かる。
-  XoM が意味を持つのは、メモリ上のコードがファイルと異なる (ロード時に並べ替える) 場合。
-- 書き込みと実行を両方許したマッピング (RWX) は対象外で、読める。
-- `libcrypto` を使うプログラムは `enforce` では未対応 (落ちる)。当面このまま。
 
-### コードの並べ替えと実演 (runtime/shuffle.c, demo/)
+- コードの中身は、同じファイルを開けば読める。効果があるのは、メモリ上の配置がファイルと違う場合。
+- 書き込みと実行を両方許した領域は対象外で、読める。
+- 関数ポインタや戻りアドレスなど、データの中にあるコードのアドレスは読める。
 
-XoM の効果を示すには、メモリ上のコードがファイルと違う必要がある。`pv-run --shuffle` が起動のたびに関数の順序を変える。
+約 50 種類のプログラムを調べたところ (Ubuntu 24.04、2026-12-14)、自分のコードを読むのは `libcrypto.so.3` だけだった。
+アセンブリで書かれた暗号処理が、定数の表を `.text` に置いている。Python の `hashlib` と `ssl`、`ssh-keygen` などは、
+`enforce` では動かない。
 
-並べ替え:
-- 対象は `demo/Makefile` のオプション (`-ffunction-sections -static-pie -Wl,--emit-relocs` など) で作った、libc を使わない自作プログラム。
-  必要な情報 (`.symtab`、コードの再配置情報) がなければ起動を拒否する。glibc や既存バイナリは対象外。
-- ローダーがコードを匿名メモリに新しい順序で写し、関数をまたぐ参照とデータ内の関数ポインタを直してから XoM にする。
-- 乱数は `getrandom`。並び順は pv-run のメモリにしかなく、pv-run は guest の開始前に消える。
-- 当て推量を防ぐため、対象にはダミーの関数を 1024 個入れる。
+### 関数の並べ替えとデモ
 
-攻撃の想定: 攻撃者は実行ファイルを持ち、任意アドレスの読み取り、書き込み、関数ポインタ 1 個の上書きができる。
-目標は、データからは参照されない関数 `secret_action` を呼ぶこと。攻撃側は VM の外の Python で、対象とはパイプで話す。
+`pv-run --shuffle` は、起動のたびに関数の順番を変える。コードを匿名メモリに新しい順番で写し、
+関数をまたぐ参照とデータの中の関数ポインタを直す。`.symtab` と再配置情報が要るので、`demo/Makefile` の
+オプションでビルドした静的 PIE にしか使えない。
 
-結果 (`tests/demo.sh`、各 100 回起動した成功回数、2026-12-14):
+`demo/attack.py` は、任意のアドレスを読み書きできる攻撃者として、データからは参照されない関数を呼び出そうとする。
+100 回ずつ起動したときの成功回数 (`tests/demo.sh`、2026-12-28):
 
-| 攻撃 | 対策なし | 並べ替えのみ | XoM のみ | 両方 |
+| 関数の位置の調べ方 | 対策なし | 並べ替え | XoM | 両方 |
 |---|---|---|---|---|
-| 1. ファイルの配置から位置を計算 | 100 | 0 | 100 | 0 |
-| 2a. メモリ上のコードを読んで探す (JIT-ROP)、対象自身の読み取り | 100 | 100 | 0 | 0 |
-| 2b. 同、`write(2)` でカーネルに読ませる | 100 | 100 | 0 | 0 |
-| 3. データ内の関数ポインタを使う | 100 | 100 | 100 | 100 |
+| ファイルの中の配置から計算する | 100 | 0 | 100 | 0 |
+| メモリ上のコードを自分で読む | 100 | 100 | 0 | 0 |
+| `write()` で Linux に読ませる | 100 | 100 | 0 | 0 |
+| データの中の関数ポインタを使う | 100 | 100 | 100 | 100 |
 
-読み方と限界:
-- 3 だけは、ポインタがデータ内にある関数を目標にしている。止めるには Readactor のコードポインタ隠蔽が必要。
-- 1 の失敗のうち約半分はプログラムが落ちない (別の関数が普通に戻る)。落ちない外れは繰り返せるので、
-  同じプロセスで何度も試す攻撃はこの数字より強い。この実演では 1 回しか試していない。
-- 攻撃者が 1 つの関数を丸ごと呼ぶだけの想定。ROP チェーンやデータのみの攻撃は試していない。
+- 最後の行は、ポインタがデータの中にある別の関数を目標にしている。XoM では防げない。
+- 計算した位置が外れても、約半分はプロセスが落ちない。同じプロセスで何度も試せる攻撃には、この数字ほど強くない。
+- ROP チェーンや、データだけを書き換える攻撃は試していない。
 
-## マイルストーン
+## カーネルモジュール
 
-| # | 内容 | 完了条件 |
+- **名前**: `cr4_update_irqsoff()` や `cpu_emergency_register_virt_callback()` などは、Linux 7.0 では KVM の名前を持つ
+  モジュールにしか公開されていない。生の `mov cr4` では shadow と食い違い、後で #GP になる。
+  そこで `kvm-intel` という名前でビルドする (`kmod/Makefile` の `PV_MODNAME`)。
+- **バージョン**: 少なくとも 6.14 より前では使えない (`exe_file_deny_write_access()`)。確認したのは 7.0 だけ。
+- **VMX の ON/OFF**: 以前の実装 (ksm) の教訓から、次を守る。
+  - IPI の中でメモリを確保しない。VMXON 領域、VMCS、EPT のページは先に確保する。
+  - CR4.VMXE は VMXOFF の後に落とす。
+  - 一部の CPU だけ ON にした状態を残さない。1 つでも失敗したら全部戻す。
+  - CR4.VMXE が既に立っている CPU には触らず、EBUSY にする。
+  - `System.map` の固定アドレスや、システムコールテーブルの書き換えに頼らない。
+
+## 既知の問題
+
+- vCPU の VMCS を、最初に使う前に VMCLEAR していない。Intel の仕様では必要。
+- Linux が既に書き込み可能にしているページを EPT に載せるとき (`get_user_page_fast_only()`)、dirty の印を付けていない。
+  書き込みが失われるおそれがあるが、実際に起きるかは未確認。
+- スタックは自動で伸びない。`pv-run` が、最初から `RLIMIT_STACK` の大きさ (上限 64 MiB) で確保する。
+- `pv-run` にスクリプト (`#!`) は直接渡せない。VM の中からの exec なら動く。
+- `libcrypto` のように、コードの中のデータを読むライブラリの扱いは決めていない。
+- `scripts/ec2/oneshot.sh` は、ソースが user data の上限 (16 KB) を超えたので動かない。
+
+## テスト
+
+`tests/` にあり、`scripts/ec2/dev.sh run <名前>` で動かす。
+
+| 名前 | 確認すること |
+|---|---|
+| `m0` | CPU が必要な機能を持つか (`pv_probe`) |
+| `m1` | 全 CPU で VMXON と VMXOFF を繰り返せるか |
+| `m2` | 小さな guest に出入りできるか |
+| `m3` | システムコール、例外、特権命令の扱い |
+| `m4` | EPT と mmu_notifier、無効化との競合 |
+| `smp` | 1 つの VM で複数の vCPU を同時に動かす |
+| `run` | `pv-run` で動かした既存のプログラムが、普通の実行と同じ結果になるか。中継ループへの攻撃 |
+| `xom` | コードの読み取りを、命令とシステムコールの両方で止められるか |
+| `proc` | fork と exec。シェル、gcc、make など |
+| `sig` | シグナル |
+| `thr` | スレッド |
+| `demo` | 並べ替えと攻撃のデモ |
+
+## 性能
+
+EC2 の c7i-flex.large (nested) で測った参考値。XoM は無効。
+
+| 項目 | 普通の実行 | procvisor |
 |---|---|---|
-| M0 | 機能確認 (`pv_probe`) | EC2 で `execute_only=yes` |
-| M1 | per-CPU の VMXON/VMXOFF | 全 CPU で ON/OFF を繰り返しても落ちない |
-| M2 | 自プロセスを VM に入れて戻る | ioctl で VM entry し、VMCALL で戻る |
-| M3 | syscall 中継 | guest から `write(1, ...)` が出力される (済) |
-| M4 | EPT の遅延作成と mmu_notifier | malloc / mmap / munmap を繰り返すテストが通る (済) |
-| M4.1 | 対象を guest ring 3 へ、execve / execveat の拒否 | 特権命令が #GP で止まる (済) |
-| M4.2 | `pv_vm` (mm ごと) と `pv_vcpu` (スレッドごと) の分離 | M3 / M4 のテストと、複数 vCPU のテスト (`tests/smp.sh`) が通る (済) |
-| M4.3 | `pv-run`: 対象プログラムを最初の命令から guest で動かし、ホスト側に書き換え可能なものを残さない | 既存プログラムがネイティブと同じ結果、攻撃テストが通る (済、`tests/run.sh`) |
-| M5 | XoM。guest の読み出しは EPT、syscall 経由はホスト側の `PROT_NONE` で防ぐ | コード読み出しで違反を検出、通常実行は継続 (済、`tests/xom.sh`。`libcrypto` の扱いは未決) |
-| M5.1 | vDSO と中継ループのページを guest で実行できなくする | 両方を実行するテストが `enforce` で止まる (済、`tests/xom.sh`) |
-| M5.2 | 関数単位の並べ替え (`--shuffle`) と攻撃の実演 | 片方だけでは破られ、両方で止まる (済、`tests/demo.sh`) |
-| M6.1 | fork / exec の継承 | シェル、gcc、make などがネイティブと同じ結果で、子も VM 内で動く (済、`tests/proc.sh`) |
-| M6.2 | シグナルハンドラ | ハンドラが VM 内で動き、`dash` の `wait` と `xargs` がネイティブと同じになる (済、`tests/sig.sh`) |
-| M6.3 | スレッド | open の検査の競合をなくし、pthread を使うプログラムが動く (済、`tests/thr.sh`) |
-| M7 | 評価 | nested 上なので性能は参考値 |
+| システムコール (`getppid`) | 0.1 µs | 8.1 µs |
+| fork | 0.20 ms | 2.9 ms |
+| fork + exec | 0.51 ms | 5.2 ms |
+| `xz -T2` | 1.21 s | 1.36 s |
 
-## ksm から引き継ぐ教訓 (最初から守る)
-
-- IPI / VMX root でメモリを確保しない。VMXON 領域・VMCS・EPT ページはプロセスコンテキストで事前確保する。
-- VMXON 後の失敗経路では必ず VMXOFF してから CR4.VMXE を落とす。
-- 一部の CPU だけ成功した状態を残さない (失敗したら全 CPU を戻す)。
-- `System.map` 由来の固定アドレスや syscall テーブル書き換えを使わない (KASLR, 6.9+ の syscall 分岐, IBT)。
-- guest CR3 の bit 63 (PCID NOFLUSH) を VMCS にそのまま書かない。
-- ホストの CET (S_CET, SSP) と PKRU, XSAVE 状態を VM entry/exit で正しく扱う。
-- kvm_intel と VMXON を取り合わない (開発機ではブラックリスト)。
-
-## カーネル 7.0 での制約と回避 (ハック)
-
-`cr4_update_irqsoff()` / `cr4_read_shadow()` / `cpu_emergency_{,un}register_virt_callback()` は
-`module:kvm,kvm-amd,kvm-intel` 限定の export になっている。CR4 の shadow を更新せずに VMXE を立てると、
-後でカーネルが shadow から CR4 を書き戻した時点で VMX 動作中に VMXE が落ち #GP になるため、生の
-`mov cr4` は使えない。
-
-そこで pv.ko を **`kvm-intel` というモジュール名でビルド**する (`kmod/Makefile` の `PV_MODNAME`)。
-制限はモジュール名だけで判定されるので通る。本物の kvm_intel とは同時に読み込めない。
-将来きれいにするなら、export を広げた独自カーネルか、KVM 改造案に移る。
-標準 KVM (7.0) のメモリ属性は `PRIVATE` のみで、execute-only は指定できないことも確認済み。
-
-## 未決事項
-
-- `libcrypto` のようにコード内のデータを読むライブラリの扱い (ページ単位の除外、ファイル単位の除外、再ビルド)。
+XoM を有効にすると、無効の場合より最大で 3% ほど延びた (2026-12-14)。
