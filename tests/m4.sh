@@ -2,13 +2,8 @@
 # M4: EPT follows the process's page tables through an mmu_notifier; no page
 # is pinned. Runs as root on the target, from the repo root.
 set -Eeuo pipefail
-STEP=init
-trap 'echo "PV_FAIL step=$STEP line=$LINENO"' ERR
-step() { STEP=$1; echo "PV_STEP $1"; }
+. tests/lib.sh
 
-PVCTL=tools/pvctl
-KO=kmod/kvm-intel.ko   # see PV_MODNAME in kmod/Makefile
-MOD=kvm_intel
 # Free memory including the per-CPU free lists, which MemFree leaves out and
 # which hold 100+ MiB right after a large process exits.
 free_mb() {
@@ -72,9 +67,6 @@ step off-and-unload
 $PVCTL off
 rmmod $MOD
 
-step dmesg-clean
-if dmesg | grep -E -e 'WARNING|BUG:|Oops|general protection|refcount_t|bad page|Bad page'; then
-	false
-fi
+dmesg_clean
 
 step done

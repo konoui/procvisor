@@ -1,23 +1,7 @@
 #!/bin/bash
 # M1: per-CPU VMXON/VMXOFF. Runs as root on the target, from the repo root.
 set -Eeuo pipefail
-STEP=init
-trap 'echo "PV_FAIL step=$STEP line=$LINENO"' ERR
-step() { STEP=$1; echo "PV_STEP $1"; }
-
-PVCTL=tools/pvctl
-KO=kmod/kvm-intel.ko   # see PV_MODNAME in kmod/Makefile
-MOD=kvm_intel
-NCPU=$(nproc)
-
-# CR4.VMXE must be clear on every CPU once procvisor has let go.
-vmxe_clear() {
-	dmesg -C
-	insmod kmod/pv_probe.ko
-	rmmod pv_probe
-	dmesg | grep 'pv_probe: CR4.VMXE'
-	dmesg | grep -q 'pv_probe: CR4.VMXE already set on 0 of'
-}
+. tests/lib.sh
 
 step build
 make -C kmod

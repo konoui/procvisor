@@ -74,7 +74,7 @@ static long emulate_arch_prctl(struct pv_vcpu_regs *r)
 	}
 }
 
-static void handle_syscall(struct pv_ctx *c, struct pv_vcpu_regs *r)
+static void handle_syscall(struct pv_vcpu_regs *r)
 {
 	long nr = r->rax, ret;
 
@@ -86,12 +86,9 @@ static void handle_syscall(struct pv_ctx *c, struct pv_vcpu_regs *r)
 	case SYS_clone3:
 	case SYS_fork:
 	case SYS_vfork:
-	case SYS_rt_sigreturn:
-		ret = -ENOSYS;		/* not supported in the guest */
-		break;
+	case SYS_rt_sigreturn:		/* not supported in the guest */
 	case SYS_execve:
-	case SYS_execveat:
-		/* The new program would run outside the VM: refuse until pv-run. */
+	case SYS_execveat:		/* the new program would run outside the VM */
 		ret = -ENOSYS;
 		break;
 	default:
@@ -99,7 +96,6 @@ static void handle_syscall(struct pv_ctx *c, struct pv_vcpu_regs *r)
 		ret = raw_syscall6(nr, r->rdi, r->rsi, r->rdx, r->r10, r->r8, r->r9);
 	}
 	r->rax = ret;
-	c->syscalls++;
 }
 
 /* Takes over @vm. */
@@ -183,7 +179,7 @@ int pv_call(struct pv_ctx *c, long (*fn)(void *), void *arg, long *ret)
 		}
 		switch (run.exit) {
 		case PV_EXIT_SYSCALL:
-			handle_syscall(c, &run.regs);
+			handle_syscall(&run.regs);
 			continue;
 		case PV_EXIT_INTR:
 			continue;		/* the signal was handled on the way out */

@@ -24,36 +24,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "pv_ioctl.h"
-
-#define PG	4096UL
+#include "test.h"
 
 extern char **environ;
-static int failures, xom;
+static int xom;
 static __thread int tls_value = 77;
 static char *self;
-
-#define CHECK(name, cond, ...)							\
-	do {									\
-		int ok_ = !!(cond);						\
-		printf("PV_CHECK %-24s %s ", name, ok_ ? "ok  " : "FAIL");	\
-		printf(__VA_ARGS__);						\
-		printf("\n");							\
-		failures += !ok_;						\
-	} while (0)
-
-/* The module answers ENOTTY to its own ioctls from inside a VM. */
-static int inside(void)
-{
-	int fd = open("/dev/procvisor", O_RDWR | O_CLOEXEC), r, e;
-
-	if (fd < 0)
-		return 0;
-	r = ioctl(fd, PV_IOC_CREATE_VM);
-	e = errno;
-	close(fd);
-	return r < 0 && e == ENOTTY;
-}
 
 /* Can the kernel read this program's code for it? */
 static int code_readable(void)
@@ -329,6 +305,5 @@ int main(int argc, char **argv)
 	test_fork();
 	test_refused();
 	test_exec();
-	printf("PV_PROC %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
-	return failures != 0;
+	return verdict("PV_PROC");
 }

@@ -23,29 +23,7 @@
 #include <sys/time.h>
 
 #include "libpv.h"
-
-static int failures;
-
-#define CHECK(name, cond, ...)							\
-	do {									\
-		if (cond) {							\
-			printf("PV_CHECK %-22s ok   ", name);			\
-		} else {							\
-			printf("PV_CHECK %-22s FAIL ", name);			\
-			failures++;						\
-		}								\
-		printf(__VA_ARGS__);						\
-		printf("\n");							\
-		fflush(stdout);							\
-	} while (0)
-
-static double now(void)
-{
-	struct timespec ts;
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return ts.tv_sec + ts.tv_nsec / 1e9;
-}
+#include "test.h"
 
 /* ---- guest functions --------------------------------------------------- */
 
@@ -372,8 +350,7 @@ static int run_all(void)
 	if (!pv_get_stats(&c, &st))
 		pv_print_stats(stdout, &st);
 	pv_close(&c);
-	printf("PV_M3 %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
-	return failures ? 1 : 0;
+	return verdict("PV_M3");
 }
 
 int main(int argc, char **argv)

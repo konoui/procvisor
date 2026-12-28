@@ -22,6 +22,7 @@
 #include <sys/wait.h>
 
 #include "libpv.h"
+#include "test.h"
 
 #ifndef MADV_PAGEOUT
 #define MADV_PAGEOUT 21
@@ -30,19 +31,7 @@
 #define MADV_COLLAPSE 25
 #endif
 
-#define PG	4096UL
 #define THP	(2UL << 20)
-
-static int failures;
-
-#define CHECK(name, cond, ...)							\
-	do {									\
-		int ok_ = !!(cond);						\
-		printf("PV_CHECK %-24s %s ", name, ok_ ? "ok  " : "FAIL");	\
-		printf(__VA_ARGS__);						\
-		printf("\n");							\
-		failures += !ok_;						\
-	} while (0)
 
 /* ---- guest functions ------------------------------------------------------ */
 
@@ -180,7 +169,7 @@ static void test_private(struct pv_ctx *c, int fd)
 	      r < 0 ? "stopped" : "went through");
 }
 
-static void test_file(struct pv_ctx *c, const char *path, int fd)
+static void test_file(struct pv_ctx *c, int fd)
 {
 	volatile long *p = mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	unsigned char vec = 1;
@@ -201,7 +190,6 @@ static void test_file(struct pv_ctx *c, const char *path, int fd)
 	v = load(c, p);
 	CHECK("refault-from-disk", v == 0x2222, "guest reads 0x%lx", v);
 	munmap((void *)p, PG);
-	(void)path;
 }
 
 static void test_fork(struct pv_ctx *c)
@@ -379,7 +367,7 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		test_private(&c, fd);
-		test_file(&c, path, fd);
+		test_file(&c, fd);
 		test_fork(&c);
 		test_thp(&c);
 		test_vdso(&c);
@@ -390,6 +378,5 @@ int main(int argc, char **argv)
 	if (!pv_get_stats(&c, &st))
 		pv_print_stats(stdout, &st);
 	pv_close(&c);
-	printf("PV_M4 %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
-	return failures ? 1 : 0;
+	return verdict("PV_M4");
 }

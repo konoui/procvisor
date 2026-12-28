@@ -27,20 +27,8 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-#include "pv_ioctl.h"
+#include "test.h"
 
-#define PG	4096UL
-
-static int failures;
-
-#define CHECK(name, cond, ...)							\
-	do {									\
-		int ok_ = !!(cond);						\
-		printf("PV_CHECK %-24s %s ", name, ok_ ? "ok  " : "FAIL");	\
-		printf(__VA_ARGS__);						\
-		printf("\n");							\
-		failures += !ok_;						\
-	} while (0)
 
 /* expr must fail with errno err */
 #define REFUSED(name, expr, err)						\
@@ -250,6 +238,5 @@ int main(int argc, char **argv)
 	test_mappings();
 	test_escape();
 	test_vcpu_fd();
-	printf("PV_RT %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
-	return failures ? 1 : 0;
+	return verdict("PV_RT");
 }

@@ -29,34 +29,12 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "pv_ioctl.h"
+#include "test.h"
 
-#define PG	4096UL
 
-static int failures, native;
+static int native;
 static char *self;
 static atomic_int stop;
-
-#define CHECK(name, cond, ...)							\
-	do {									\
-		int ok_ = !!(cond);						\
-		printf("PV_CHECK %-24s %s ", name, ok_ ? "ok  " : "FAIL");	\
-		printf(__VA_ARGS__);						\
-		printf("\n");							\
-		failures += !ok_;						\
-	} while (0)
-
-static int inside(void)
-{
-	int fd = open("/dev/procvisor", O_RDWR | O_CLOEXEC), r, e;
-
-	if (fd < 0)
-		return 0;
-	r = ioctl(fd, PV_IOC_CREATE_VM);
-	e = errno;
-	close(fd);
-	return r < 0 && e == ENOTTY;
-}
 
 static void start(pthread_t *t, void *(*fn)(void *), void *arg)
 {
@@ -66,14 +44,6 @@ static void start(pthread_t *t, void *(*fn)(void *), void *arg)
 		printf("pthread_create: %s\n", strerror(r));
 		exit(1);
 	}
-}
-
-static double now(void)
-{
-	struct timespec ts;
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
 static void ms(int n) { usleep(n * 1000); }
@@ -478,6 +448,5 @@ int main(int argc, char **argv)
 	test_fork();
 	if (!native)
 		test_proc_mem();
-	printf("PV_THR %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
-	return failures ? 1 : 0;
+	return verdict("PV_THR");
 }

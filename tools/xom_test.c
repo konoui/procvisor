@@ -23,18 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define PG	4096UL
-
-static int failures;
-
-#define CHECK(name, cond, ...)							\
-	do {									\
-		int ok_ = !!(cond);						\
-		printf("PV_CHECK %-24s %s ", name, ok_ ? "ok  " : "FAIL");	\
-		printf(__VA_ARGS__);						\
-		printf("\n");							\
-		failures += !ok_;						\
-	} while (0)
+#include "test.h"
 
 static const unsigned char ret42[] = { 0xb8, 42, 0, 0, 0, 0xc3 };	/* mov $42,%eax; ret */
 static const unsigned char ret43[] = { 0xb8, 43, 0, 0, 0, 0xc3 };
@@ -177,6 +166,5 @@ int main(int argc, char **argv)
 	if (!strcmp(mode, "exec-loop"))
 		return call(find_exec(""));
 	test_all();
-	printf("PV_XOM %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
-	return failures ? 1 : 0;
+	return verdict("PV_XOM");
 }

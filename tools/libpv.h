@@ -27,7 +27,6 @@ struct pv_ctx {
 	int vm, vcpu;
 	void *stack;
 	size_t stack_size;
-	unsigned long syscalls;
 	struct pv_run last;		/* exit that ended the last failed pv_call */
 };
 

@@ -2,18 +2,11 @@
 # pv-run: ordinary programs inside the VM, and a program that attacks the
 # host side. Runs as root on the target, from the repo root.
 set -Eeuo pipefail
-STEP=init
-trap 'echo "PV_FAIL step=$STEP line=$LINENO"' ERR
-step() { STEP=$1; echo "PV_STEP $1"; }
+. tests/lib.sh
 
-PVCTL=tools/pvctl
-RUN=$PWD/runtime/pv-run
-KO=kmod/kvm-intel.ko   # see PV_MODNAME in kmod/Makefile
-MOD=kvm_intel
 export LC_ALL=C
 
 # same NAME CMD...: same output and exit status as without pv-run.
-fails=0
 same() {
 	local name=$1 a=0 b=0; shift
 	"$@" < /etc/services > /tmp/run-a.out 2> /tmp/run-a.err || a=$?
@@ -115,10 +108,7 @@ step off-and-unload
 $PVCTL off
 rmmod $MOD
 
-step dmesg-clean
-if dmesg | grep -E -e 'WARNING|BUG:|Oops|general protection|refcount_t|[Bb]ad page|lockup'; then
-	false
-fi
+dmesg_clean
 
 echo "PV_RUN $([ $fails = 0 ] && echo ok || echo FAIL) ($fails failures)"
 step done

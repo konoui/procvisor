@@ -2,9 +2,7 @@
 # Code shuffling and execute-only memory against a vulnerable program, see
 # demo/. Runs as root on the target, from the repo root.
 set -Eeuo pipefail
-STEP=init
-trap 'echo "PV_FAIL step=$STEP line=$LINENO"' ERR
-step() { STEP=$1; echo "PV_STEP $1"; }
+. tests/lib.sh
 
 step build
 make -C kmod
@@ -14,8 +12,8 @@ make -C demo
 
 step load
 dmesg -C
-insmod kmod/kvm-intel.ko   # see PV_MODNAME in kmod/Makefile
-tools/pvctl on
+insmod $KO
+$PVCTL on
 
 step refused
 rc=0; runtime/pv-run --shuffle /usr/sbin/ldconfig.real -p || rc=$?; [ $rc = 126 ]
@@ -25,11 +23,8 @@ step attacks
 python3 demo/attack.py "${RUNS:-100}"
 
 step off-and-unload
-tools/pvctl off
-rmmod kvm_intel
+$PVCTL off
+rmmod $MOD
 
-step dmesg-clean
-if dmesg | grep -E -e 'WARNING|BUG:|Oops|general protection|refcount_t|[Bb]ad page|lockup'; then
-	false
-fi
+dmesg_clean
 step done

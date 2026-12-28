@@ -2,14 +2,9 @@
 # Several vCPUs of one process on one VM. Runs as root on the target, from the
 # repo root.
 set -Eeuo pipefail
-STEP=init
-trap 'echo "PV_FAIL step=$STEP line=$LINENO"' ERR
-step() { STEP=$1; echo "PV_STEP $1"; }
+. tests/lib.sh
 
-PVCTL=tools/pvctl
 T=tools/smp_test
-KO=kmod/kvm-intel.ko   # see PV_MODNAME in kmod/Makefile
-MOD=kvm_intel
 
 step build
 make -C kmod
@@ -42,9 +37,6 @@ step off-and-unload
 $PVCTL off
 rmmod $MOD
 
-step dmesg-clean
-if dmesg | grep -E -e 'WARNING|BUG:|Oops|general protection|refcount_t|[Bb]ad page|lockup'; then
-	false
-fi
+dmesg_clean
 
 step done

@@ -30,31 +30,10 @@
 #include <ucontext.h>
 #include <unistd.h>
 
-#include "pv_ioctl.h"
+#include "test.h"
 
-static int failures, native;
+static int native;
 static char *self;
-
-#define CHECK(name, cond, ...)							\
-	do {									\
-		int ok_ = !!(cond);						\
-		printf("PV_CHECK %-24s %s ", name, ok_ ? "ok  " : "FAIL");	\
-		printf(__VA_ARGS__);						\
-		printf("\n");							\
-		failures += !ok_;						\
-	} while (0)
-
-static int inside(void)
-{
-	int fd = open("/dev/procvisor", O_RDWR | O_CLOEXEC), r, e;
-
-	if (fd < 0)
-		return 0;
-	r = ioctl(fd, PV_IOC_CREATE_VM);
-	e = errno;
-	close(fd);
-	return r < 0 && e == ENOTTY;
-}
 
 static volatile sig_atomic_t count, depth, max_depth, was_inside, last_code, last_pid, last_value;
 static void *volatile last_addr;
@@ -529,6 +508,5 @@ int main(int argc, char **argv)
 	test_storm();
 	test_faults();
 	test_children();
-	printf("PV_SIG %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
-	return failures != 0;
+	return verdict("PV_SIG");
 }

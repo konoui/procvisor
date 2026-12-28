@@ -3,29 +3,10 @@
 # --xom=enforce, reading code ends the program, and --xom=log lists the reads.
 # Runs as root on the target, from the repo root.
 set -Eeuo pipefail
-STEP=init
-trap 'echo "PV_FAIL step=$STEP line=$LINENO"' ERR
-step() { STEP=$1; echo "PV_STEP $1"; }
+. tests/lib.sh
 
-PVCTL=tools/pvctl
-RUN=$PWD/runtime/pv-run
-KO=kmod/kvm-intel.ko   # see PV_MODNAME in kmod/Makefile
-MOD=kvm_intel
 export LC_ALL=C
-
-fails=0
-check() { # NAME OK DETAIL
-	printf 'PV_CHECK %-24s %s %s\n' "$1" "$([ "$2" = 1 ] && echo 'ok  ' || echo FAIL)" "$3"
-	[ "$2" = 1 ] || fails=$((fails + 1))
-}
-
-same() { # NAME CMD...: as without pv-run
-	local name=$1 a=0 b=0 ok=0; shift
-	"$@" < /etc/services > /tmp/xom-a.out 2>&1 || a=$?
-	timeout 60 "$RUN" --xom=enforce "$@" < /etc/services > /tmp/xom-b.out 2>&1 || b=$?
-	[ $a = $b ] && cmp -s /tmp/xom-a.out /tmp/xom-b.out && ok=1
-	check "$name" $ok "status $b, natively $a"
-}
+XOM_MODES=enforce
 
 ends() { # NAME MODE ARG STATUS [PATTERN]: xom_test ARG; PATTERN is for dmesg
 	local rc=0 ok=0
@@ -87,10 +68,7 @@ step off-and-unload
 $PVCTL off
 rmmod $MOD
 
-step dmesg-clean
-if dmesg | grep -E -e 'WARNING|BUG:|Oops|general protection|refcount_t|[Bb]ad page|lockup'; then
-	false
-fi
+dmesg_clean
 
 echo "PV_XOM $([ $fails = 0 ] && echo ok || echo FAIL) ($fails failures)"
 step done

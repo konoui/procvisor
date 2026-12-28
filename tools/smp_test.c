@@ -20,21 +20,10 @@
 #include <sys/wait.h>
 
 #include "libpv.h"
+#include "test.h"
 
-#define PG		4096UL
 #define PMD		(2UL << 20)
 #define MAX_THREADS	8
-
-static int failures;
-
-#define CHECK(name, cond, ...)							\
-	do {									\
-		int ok_ = !!(cond);						\
-		printf("PV_CHECK %-24s %s ", name, ok_ ? "ok  " : "FAIL");	\
-		printf(__VA_ARGS__);						\
-		printf("\n");							\
-		failures += !ok_;						\
-	} while (0)
 
 static void *anon(size_t len)
 {
@@ -56,7 +45,6 @@ struct worker {
 	pthread_barrier_t *start;
 	long (*fn)(void *);
 	void *arg;
-	int id;
 	long ret;
 	int err;
 };
@@ -88,7 +76,7 @@ static long run_threads(const struct pv_ctx *vm, int n, long (*fn)(void *), void
 
 	pthread_barrier_init(&start, NULL, n);
 	for (i = 0; i < n; i++) {
-		w[i] = (struct worker){ .vm = vm, .start = &start, .fn = fn, .id = i,
+		w[i] = (struct worker){ .vm = vm, .start = &start, .fn = fn,
 					.arg = (char *)args + i * size };
 		pthread_create(&w[i].th, NULL, worker_main, &w[i]);
 	}
@@ -387,6 +375,5 @@ int main(int argc, char **argv)
 	if (!pv_get_stats(&c, &st))
 		pv_print_stats(stdout, &st);
 	pv_close(&c);
-	printf("PV_SMP %s (%d failures)\n", failures ? "FAIL" : "ok", failures);
-	return failures ? 1 : 0;
+	return verdict("PV_SMP");
 }

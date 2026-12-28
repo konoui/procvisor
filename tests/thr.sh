@@ -1,33 +1,9 @@
 #!/bin/bash
 # Threads run in the VM. Runs as root on the target, from the repo root.
 set -Eeuo pipefail
-STEP=init
-trap 'echo "PV_FAIL step=$STEP line=$LINENO"' ERR
-step() { STEP=$1; echo "PV_STEP $1"; }
+. tests/lib.sh
 
-PVCTL=tools/pvctl
-RUN=$PWD/runtime/pv-run
-KO=kmod/kvm-intel.ko   # see PV_MODNAME in kmod/Makefile
-MOD=kvm_intel
 export LC_ALL=C
-
-fails=0
-check() { # NAME OK DETAIL
-	printf 'PV_CHECK %-24s %s %s\n' "$1" "$([ "$2" = 1 ] && echo 'ok  ' || echo FAIL)" "$3"
-	[ "$2" = 1 ] || fails=$((fails + 1))
-}
-
-same() { # NAME CMD...: as without pv-run, with and without XoM
-	local name=$1 m a b ok; shift
-	for m in off enforce; do
-		a=0 b=0 ok=0
-		"$@" < /etc/services > /tmp/thr-a.out 2>&1 || a=$?
-		timeout 60 "$RUN" --xom=$m "$@" < /etc/services > /tmp/thr-b.out 2>&1 || b=$?
-		[ $a = $b ] && cmp -s /tmp/thr-a.out /tmp/thr-b.out && ok=1
-		check "$name-$m" $ok "status $b, natively $a, $(stat -c %s /tmp/thr-b.out) bytes"
-		[ $ok = 1 ] || diff /tmp/thr-a.out /tmp/thr-b.out | head -5 || true
-	done
-}
 
 step build
 make -C kmod
@@ -109,10 +85,7 @@ step off-and-unload
 $PVCTL off
 rmmod $MOD
 
-step dmesg-clean
-if dmesg | grep -E -e 'WARNING|BUG:|Oops|general protection|refcount_t|[Bb]ad page|lockup|cannot set up the'; then
-	false
-fi
+dmesg_clean 'cannot set up the'
 
 echo "PV_THREADS $([ $fails = 0 ] && echo ok || echo FAIL) ($fails failures)"
 step done
