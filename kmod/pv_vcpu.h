@@ -45,16 +45,22 @@ struct pv_vcpu {
 	bool ept_flush;			/* INVEPT before the next entry */
 	int vpid;
 	bool vmcs_ready;		/* controls and constant guest state written */
+	bool moved;			/* newly active on a CPU since the last entry */
 	int host_cpu;			/* CPU whose per-CPU host state is in the VMCS */
 	unsigned long host_cr3, host_cr4;
 	u64 host_fs_base;
 
-	/* Guest registers; rip..gs_base are cached VMCS fields (dirty = newer here). */
+	/*
+	 * Guest registers; rip..gs_base are cached VMCS fields (dirty = newer
+	 * here). The guest changes fs_base and gs_base without an exit, too:
+	 * pv_vcpu_read_bases() before they are used.
+	 */
 	struct_group_tagged(pv_guest, guest,
 		struct pv_regs gpr;
 		u64 rip, rsp, rflags, fs_base, gs_base;
 	);
 	unsigned int dirty;
+	bool bases_stale;		/* the guest has run since they were read */
 
 	struct pv_vcpu_stats stats;
 
@@ -85,6 +91,8 @@ void pv_vcpu_free(struct pv_vcpu *v);
 
 /* Registers as the guest may set them (pv_vcpu.c). */
 u64 pv_guest_rflags(u64 rflags);
+/* Bring v->fs_base and v->gs_base up to date. v->lock held; sleeps. */
+int pv_vcpu_read_bases(struct pv_vcpu *v);
 
 /* pv_proc.c */
 bool pv_relay_fork(struct pv_vcpu *v, struct pv_call *call);

@@ -22,6 +22,8 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <asm/hwcap2.h>
+#include <asm/prctl.h>
 #include <unistd.h>
 
 #include "test.h"
@@ -94,6 +96,62 @@ static int fork_keeps_registers(void)
 	return status_of(ret);
 }
 
+static unsigned long gs_base(void)
+{
+	unsigned long v;
+
+	asm volatile("rdgsbase %0" : "=r"(v));
+	return v;
+}
+
+static void *gs_thread(void *ret)
+{
+	*(unsigned long *)ret = gs_base();
+	return NULL;
+}
+
+/* WRFSBASE and WRGSBASE: the module does not see the guest change these. */
+static void test_bases(void)
+{
+	const unsigned long set = 0x123456789000;
+	unsigned long fs = 0, gs = 0, thread = 0;
+	pthread_t th;
+	long ret;
+	int st;
+
+	if (!(getauxval(AT_HWCAP2) & HWCAP2_FSGSBASE)) {
+		printf("no FSGSBASE\n");
+		return;
+	}
+	/* No C code, which may use thread-local storage, while FS is off. */
+	asm volatile("rdfsbase %%r12\n\twrfsbase %[set]\n\tsyscall\n\twrfsbase %%r12"
+		     : "=a"(ret)
+		     : "a"((long)SYS_arch_prctl), "D"((long)ARCH_GET_FS), "S"(&fs), [set] "r"(set)
+		     : "rcx", "r11", "r12", "memory");
+	CHECK("get-fs-after-wrfsbase", !ret && fs == set, "0x%lx", fs);
+
+	asm volatile("wrgsbase %0" : : "r"(set));
+	ret = syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
+	CHECK("get-gs-after-wrgsbase", !ret && gs == set, "0x%lx", gs);
+	asm volatile("wrgsbase %0" : : "r"(set + 1));
+	st = fork();
+	if (!st)
+		_exit(gs_base() == set + 1 ? 42 : 1);
+	st = status_of(st);
+	CHECK("fork-keeps-gs-base", st == 42 << 8, "status 0x%x", st);
+	asm volatile("wrgsbase %0" : : "r"(set + 2));
+	if (!pthread_create(&th, NULL, gs_thread, &thread))
+		pthread_join(th, NULL);
+	CHECK("thread-keeps-gs-base", thread == set + 2, "0x%lx", thread);
+	CHECK("gs-base-unchanged", gs_base() == set + 2, "0x%lx", gs_base());
+
+	/* Set by a system call, then not to be overwritten with an older value. */
+	ret = syscall(SYS_arch_prctl, ARCH_SET_GS, set + 3);
+	gs = 0;
+	ret |= syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
+	CHECK("get-gs-after-set-gs", !ret && gs == set + 3 && gs_base() == set + 3, "0x%lx", gs);
+	asm volatile("wrgsbase %0" : : "r"(0UL));
+}
 
 static void test_fork(void)
 {
@@ -303,6 +361,7 @@ int main(int argc, char **argv)
 	xom = !code_readable();
 	printf("XoM is %s\n", xom ? "on" : "off");
 	test_fork();
+	test_bases();
 	test_refused();
 	test_exec();
 	return verdict("PV_PROC");

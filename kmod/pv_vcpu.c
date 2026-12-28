@@ -165,9 +165,10 @@ static int pv_vcpu_setup_vmcs(struct pv_vcpu *v)
 
 /* ---- entry ----------------------------------------------------------------- */
 
-static int pv_vcpu_sync_vmcs(struct pv_vcpu *v, int cpu, bool moved)
+static int pv_vcpu_sync_vmcs(struct pv_vcpu *v, int cpu)
 {
 	unsigned long cr3 = __read_cr3(), cr4 = cr4_read_shadow();
+	const bool moved = v->moved;
 	int err = 0;
 
 	if (moved || v->host_cpu != cpu) {
@@ -203,37 +204,77 @@ static int pv_vcpu_sync_vmcs(struct pv_vcpu *v, int cpu, bool moved)
 	if (err)
 		return -EIO;
 	v->dirty = 0;
+	v->moved = false;
+	return 0;
+}
+
+/*
+ * Make the VMCS current. 0: preemption and IRQs are off, pv_vcpu_deactivate()
+ * has to follow. -EAGAIN: this CPU is going offline, try again in a moment, when
+ * the thread has been migrated away.
+ */
+static int pv_vcpu_activate(struct pv_vcpu *v)
+{
+	bool moved;
+	int ret;
+
+	for (;;) {
+		preempt_disable();
+		if (READ_ONCE(v->lv.cpu) < 0 || READ_ONCE(v->lv.cpu) == smp_processor_id())
+			break;
+		/* The thread moved: VMCLEAR on the old CPU first. */
+		preempt_enable();
+		pv_vmcs_release(&v->lv);
+	}
+	local_irq_disable();
+	ret = pv_vmcs_activate(&v->lv, &moved);
+	v->moved |= moved;
+	if (ret) {
+		local_irq_enable();
+		preempt_enable();
+	}
+	return ret;
+}
+
+static void pv_vcpu_deactivate(void)
+{
+	/* A pending external interrupt is delivered here (not acked on exit). */
+	local_irq_enable();
+	preempt_enable();
+}
+
+int pv_vcpu_read_bases(struct pv_vcpu *v)
+{
+	int ret;
+
+	if (!v->bases_stale)
+		return 0;
+	while ((ret = pv_vcpu_activate(v)) == -EAGAIN)
+		schedule_timeout_uninterruptible(1);
+	if (ret)
+		return ret;
+	if (!(v->dirty & PV_HAS_FS))
+		v->fs_base = pv_vmread(GUEST_FS_BASE);
+	if (!(v->dirty & PV_HAS_GS))
+		v->gs_base = pv_vmread(GUEST_GS_BASE);
+	v->bases_stale = false;
+	pv_vcpu_deactivate();
 	return 0;
 }
 
 /* One VM entry and exit. Returns 0 with *ex filled, or a negative errno. */
 static int pv_vcpu_enter(struct pv_vcpu *v, struct pv_exit_info *ex)
 {
-	bool moved;
 	int cpu, ret;
 
-	for (;;) {
-		preempt_disable();
-		cpu = smp_processor_id();
-		if (READ_ONCE(v->lv.cpu) >= 0 && READ_ONCE(v->lv.cpu) != cpu) {
-			/* The thread moved: VMCLEAR on the old CPU first. */
-			preempt_enable();
-			pv_vmcs_release(&v->lv);
-			continue;
-		}
-		local_irq_disable();
-		ret = pv_vmcs_activate(&v->lv, &moved);
-		if (ret != -EAGAIN)
-			break;
-		/* This CPU is going offline; wait to be migrated away. */
-		local_irq_enable();
-		preempt_enable();
+	while ((ret = pv_vcpu_activate(v)) == -EAGAIN) {
 		if (signal_pending(current))
 			return -EINTR;
 		schedule_timeout_uninterruptible(1);
 	}
 	if (ret)
-		goto out;
+		return ret;
+	cpu = smp_processor_id();
 
 	if (!v->vmcs_ready) {
 		ret = pv_vcpu_setup_vmcs(v);
@@ -241,7 +282,7 @@ static int pv_vcpu_enter(struct pv_vcpu *v, struct pv_exit_info *ex)
 			goto out;
 		v->vmcs_ready = true;
 	}
-	ret = pv_vcpu_sync_vmcs(v, cpu, moved);
+	ret = pv_vcpu_sync_vmcs(v, cpu);
 	if (ret)
 		goto out;
 
@@ -269,6 +310,8 @@ static int pv_vcpu_enter(struct pv_vcpu *v, struct pv_exit_info *ex)
 		goto out;
 	}
 	v->lv.launched = true;
+	/* Not read here: under a hypervisor that can cost an exit each. */
+	v->bases_stale = true;
 	/* VM exit set the TR limit to 0x67, cutting off the I/O bitmap. */
 	invalidate_tss_limit();
 
@@ -295,9 +338,7 @@ static int pv_vcpu_enter(struct pv_vcpu *v, struct pv_exit_info *ex)
 		break;
 	}
 out:
-	/* A pending external interrupt is delivered here (not acked on exit). */
-	local_irq_enable();
-	preempt_enable();
+	pv_vcpu_deactivate();
 	return ret;
 }
 
@@ -471,11 +512,17 @@ static void pv_regs_in(struct pv_vcpu *v, const struct pv_vcpu_regs *r)
 	v->rip = r->rip;
 	v->rsp = r->rsp;
 	v->rflags = pv_guest_rflags(r->rflags);
+	v->dirty |= PV_HAS_RIP | PV_HAS_RSP | PV_HAS_RFLAGS;
+	/* These rarely change, and under a hypervisor a write can cost an exit. */
+	if (v->bases_stale || v->fs_base != r->fs_base)
+		v->dirty |= PV_HAS_FS;
+	if (v->bases_stale || v->gs_base != r->gs_base)
+		v->dirty |= PV_HAS_GS;
 	v->fs_base = r->fs_base;
 	v->gs_base = r->gs_base;
-	v->dirty |= PV_HAS_RIP | PV_HAS_RSP | PV_HAS_RFLAGS | PV_HAS_FS | PV_HAS_GS;
 }
 
+/* After pv_vcpu_read_bases(). */
 static void pv_regs_out(struct pv_vcpu *v, struct pv_vcpu_regs *r)
 {
 	*r = (struct pv_vcpu_regs) {
@@ -577,6 +624,8 @@ static long pv_vcpu_run(struct pv_vcpu *v, struct pv_run __user *urun)
 		pv_regs_in(v, &run.regs);
 		memset(&run, 0, sizeof(run));
 		ret = pv_vcpu_run_guest(v, &run);
+		if (!ret)
+			ret = pv_vcpu_read_bases(v);
 		pv_regs_out(v, &run.regs);
 	}
 	mutex_unlock(&v->lock);
@@ -802,7 +851,7 @@ struct pv_vcpu *pv_vcpu_new(struct pv_vm *vm)
 	INIT_LIST_HEAD(&v->lv.node);
 	v->lv.cpu = -1;
 	v->host_cpu = -1;
-	v->dirty = PV_HAS_HOST_FS;
+	v->dirty = PV_DIRTY_ALL;
 
 	ret = -ENOMEM;
 	v->vmcs = pv_vmcs_alloc();

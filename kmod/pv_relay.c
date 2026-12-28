@@ -31,6 +31,7 @@
 static long pv_relay_arch_prctl(struct pv_vcpu *v, u64 code, u64 addr)
 {
 	u64 __user *uaddr = (u64 __user *)addr;
+	int ret;
 
 	switch (code) {
 	case ARCH_SET_FS:
@@ -46,9 +47,9 @@ static long pv_relay_arch_prctl(struct pv_vcpu *v, u64 code, u64 addr)
 		}
 		return 0;
 	case ARCH_GET_FS:
-		return put_user(v->fs_base, uaddr);
 	case ARCH_GET_GS:
-		return put_user(v->gs_base, uaddr);
+		ret = pv_vcpu_read_bases(v);
+		return ret ?: put_user(code == ARCH_GET_FS ? v->fs_base : v->gs_base, uaddr);
 	default:
 		return -EINVAL;		/* shadow stacks etc. would apply to the host thread */
 	}

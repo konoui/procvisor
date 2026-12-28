@@ -117,7 +117,7 @@ Dune の sandbox は syscall ごとに引数を検査するが、`ioctl` や一�
 | `/proc/<pid>/mem` を開く | EACCES (カーネルの `mem_open` を kprobe で止める。リンク、dirfd、bind mount でも同じ) | ページの権限を無視して書ける |
 | `ptrace`、`io_uring` | ENOSYS | 同上、または open を検査できない |
 | procvisor の ioctl、vCPU fd の操作 | ENOTTY / EBADF | 自前の VM を作られる、vCPU を失う |
-| `arch_prctl(FS/GS)` | モジュールが guest の値だけ変える | ホスト側スレッドに効いてしまう |
+| `arch_prctl(FS/GS)` | モジュールが guest の値だけ変える。guest は `WRFSBASE` / `WRGSBASE` で exit なしに変えられるので、使う直前 (取得、fork) に VMCS から読む | ホスト側スレッドに効いてしまう。毎回の exit で読むと、VM の中の VM では読むたびに exit が増える |
 | `rseq`、`userfaultfd`、`pkey_*`、`modify_ldt`、shadow stack | ENOSYS | guest では正しく動かない |
 
 制約:

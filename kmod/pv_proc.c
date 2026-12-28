@@ -83,6 +83,9 @@ static int pv_fork_prepare(struct pv_vcpu *v, u64 flags, u64 stack, u64 tls)
 	struct pv_fork *f, *old = NULL;
 	int ret;
 
+	ret = pv_vcpu_read_bases(v);
+	if (ret)
+		return ret;
 	f = kvzalloc(struct_size(f, fpu, size), GFP_KERNEL_ACCOUNT);
 	if (!f)
 		return -ENOMEM;
