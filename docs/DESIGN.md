@@ -121,7 +121,7 @@ Dune の sandbox は syscall ごとに引数を検査するが、`ioctl` や一�
 | `rseq`、`userfaultfd`、`pkey_*`、`modify_ldt`、shadow stack | ENOSYS | guest では正しく動かない |
 
 制約:
-- `mseal` が必要 (Linux 6.10 以降)。root 権限が必要 (`/dev/procvisor`、`/proc/self/exe` の設定)。
+- 少なくとも Linux 6.14 以降が必要 (`exe_file_deny_write_access()` を使う。`mseal` は 6.10 以降)。root 権限が必要 (`/dev/procvisor`、`/proc/self/exe` の設定)。
 - スタックは自動で伸びないので、最初から `RLIMIT_STACK` (上限 64 MiB) の大きさで確保する。
 - `pv-run` に直接スクリプト (`#!`) は渡せない (VM 内からの exec なら動く)。
 - guest が落ちたときは、ネイティブと同じシグナルでプロセスを終え、理由を dmesg に出す。
