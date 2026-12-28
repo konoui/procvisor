@@ -11,13 +11,13 @@
 #include <linux/cpumask.h>
 #include <asm/msr.h>
 
-/* rdmsrl() was renamed rdmsrq() in v6.16. */
+/* rdmsrl() etc. were renamed rdmsrq() etc. in v6.16. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
 #define pv_rdmsr(msr, val) rdmsrq(msr, val)
-#define pv_wrmsr(msr, val) wrmsrq(msr, val)
+#define pv_rdmsr_safe(msr, p) rdmsrq_safe(msr, p)
 #else
 #define pv_rdmsr(msr, val) rdmsrl(msr, val)
-#define pv_wrmsr(msr, val) wrmsrl(msr, val)
+#define pv_rdmsr_safe(msr, p) rdmsrl_safe(msr, p)
 #endif
 
 int pv_vmx_init(void);
@@ -28,7 +28,9 @@ void pv_vmx_status(struct pv_status *st);
 /* Count a user of VMX (fails with -ENXIO if it is off); disable refuses while users exist. */
 int pv_vmx_get(void);
 void pv_vmx_put(void);
-u32 pv_vmx_revision(void);
+u64 pv_vmx_basic(void);			/* IA32_VMX_BASIC */
+struct page *pv_vmcs_alloc(void);	/* zeroed, with the revision; NULL if out of memory */
+u64 pv_msr_bitmap(void);		/* physical address; every MSR access exits */
 
 /* A VMCS that may stay active on a CPU between VM entries (vCPUs). */
 struct pv_loaded_vmcs {
@@ -39,7 +41,6 @@ struct pv_loaded_vmcs {
 };
 int pv_vmcs_activate(struct pv_loaded_vmcs *lv, bool *moved);
 void pv_vmcs_release(struct pv_loaded_vmcs *lv);
-void pv_vmcs_forget_current(void);
 void pv_invept_on_cpus(const struct cpumask *mask, u64 eptp);
 
 long pv_test_run(struct pv_test_run *r);

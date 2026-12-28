@@ -32,7 +32,6 @@
 #include <linux/percpu.h>
 #include <linux/reboot.h>
 #include <linux/smp.h>
-#include <linux/version.h>
 #include <asm/asm.h>
 #include <asm/cpufeature.h>
 #include <asm/msr.h>
@@ -44,9 +43,6 @@
 
 #include "pv.h"
 #include "pv_vmx_ops.h"
-
-#define PV_BASIC_REGION_SIZE(b)	(((b) >> 32) & 0x1fff)
-#define PV_BASIC_32BIT_ADDR	(1ULL << 48)
 
 struct pv_cpu {
 	struct page *vmxon_page;
@@ -60,8 +56,9 @@ static DEFINE_PER_CPU(struct pv_cpu, pv_cpus);
 static DEFINE_MUTEX(pv_vmx_lock);
 static bool pv_enabled;
 static unsigned int pv_users;		/* vCPUs and test runs holding VMX on */
-static u32 pv_vmcs_revision;
-static int pv_hp_state = -1;
+static u64 pv_basic;
+static struct page *pv_msr_bitmap_page;
+static int pv_hp_state;
 
 static int pv_vmxon(u64 pa)
 {
@@ -133,44 +130,38 @@ static int pv_cpu_vmxon(void)
 	return 0;
 }
 
-/* VMCLEAR every vCPU VMCS active on this CPU. IRQs off. */
-static void pv_cpu_clear_loaded(void)
+/* VMCLEAR @lv, which is active on this CPU. IRQs off. */
+static void pv_cpu_vmclear(struct pv_cpu *pc, struct pv_loaded_vmcs *lv)
 {
-	struct pv_cpu *pc = this_cpu_ptr(&pv_cpus);
-	struct pv_loaded_vmcs *lv, *tmp;
-
-	list_for_each_entry_safe(lv, tmp, &pc->loaded, node) {
-		if (pc->vmx_on)
-			pv_vmclear(lv->pa);
-		list_del_init(&lv->node);
-		lv->launched = false;
-		WRITE_ONCE(lv->cpu, -1);
-	}
-	pc->cur_vmcs = 0;
+	if (pc->vmx_on)
+		pv_vmclear(lv->pa);
+	if (pc->cur_vmcs == lv->pa)
+		pc->cur_vmcs = 0;
+	list_del_init(&lv->node);
+	lv->launched = false;
+	WRITE_ONCE(lv->cpu, -1);
 }
 
 /* Must run with IRQs off on the CPU being disabled. */
 static void pv_cpu_vmxoff(void)
 {
 	struct pv_cpu *pc = this_cpu_ptr(&pv_cpus);
+	struct pv_loaded_vmcs *lv, *tmp;
 
 	if (!pc->vmx_on)
 		return;
 
-	pv_cpu_clear_loaded();
+	list_for_each_entry_safe(lv, tmp, &pc->loaded, node)
+		pv_cpu_vmclear(pc, lv);
 	if (pv_vmxoff())
 		pr_err(PV_NAME ": cpu%d: VMXOFF faulted\n", smp_processor_id());
 	cr4_clear_bits(X86_CR4_VMXE);
 	pc->vmx_on = false;
 }
 
-static void pv_ipi_vmxon(void *failed)
+static void pv_ipi_vmxon(void *unused)
 {
-	struct pv_cpu *pc = this_cpu_ptr(&pv_cpus);
-
-	pc->last_err = pv_cpu_vmxon();
-	if (pc->last_err)
-		cpumask_set_cpu(smp_processor_id(), failed);
+	this_cpu_ptr(&pv_cpus)->last_err = pv_cpu_vmxon();
 }
 
 static void pv_ipi_vmxoff(void *unused)
@@ -180,31 +171,26 @@ static void pv_ipi_vmxoff(void *unused)
 
 int pv_vmx_enable(void)
 {
-	cpumask_var_t failed;
-	int cpu, ret = 0;
-
-	if (!zalloc_cpumask_var(&failed, GFP_KERNEL))
-		return -ENOMEM;
+	int cpu, err, ret = 0;
 
 	mutex_lock(&pv_vmx_lock);
 	cpus_read_lock();
 	if (!pv_enabled) {
-		on_each_cpu(pv_ipi_vmxon, failed, 1);
-		if (cpumask_empty(failed)) {
-			pv_enabled = true;
-		} else {
-			for_each_cpu(cpu, failed) {
-				ret = per_cpu(pv_cpus, cpu).last_err;
-				pr_err(PV_NAME ": cpu%d: VMXON failed: %d\n", cpu, ret);
+		on_each_cpu(pv_ipi_vmxon, NULL, 1);
+		for_each_online_cpu(cpu) {
+			err = per_cpu(pv_cpus, cpu).last_err;
+			if (err) {
+				pr_err(PV_NAME ": cpu%d: VMXON failed: %d\n", cpu, err);
+				ret = err;
 			}
-			/* All or nothing. */
-			on_each_cpu(pv_ipi_vmxoff, NULL, 1);
 		}
+		if (ret)		/* all or nothing */
+			on_each_cpu(pv_ipi_vmxoff, NULL, 1);
+		else
+			pv_enabled = true;
 	}
 	cpus_read_unlock();
 	mutex_unlock(&pv_vmx_lock);
-
-	free_cpumask_var(failed);
 	return ret;
 }
 
@@ -289,17 +275,9 @@ int pv_vmcs_activate(struct pv_loaded_vmcs *lv, bool *moved)
 static void pv_ipi_vmcs_clear(void *data)
 {
 	struct pv_loaded_vmcs *lv = data;
-	struct pv_cpu *pc = this_cpu_ptr(&pv_cpus);
 
-	if (lv->cpu != smp_processor_id())
-		return;		/* already cleared (CPU went through VMXOFF) */
-	if (pc->vmx_on)
-		pv_vmclear(lv->pa);
-	if (pc->cur_vmcs == lv->pa)
-		pc->cur_vmcs = 0;
-	list_del_init(&lv->node);
-	lv->launched = false;
-	WRITE_ONCE(lv->cpu, -1);
+	if (lv->cpu == smp_processor_id())	/* else the CPU went through VMXOFF */
+		pv_cpu_vmclear(this_cpu_ptr(&pv_cpus), lv);
 }
 
 /* VMCLEAR @lv wherever it is active. Sleeps. */
@@ -315,12 +293,6 @@ void pv_vmcs_release(struct pv_loaded_vmcs *lv)
 	WARN_ON_ONCE(READ_ONCE(lv->cpu) >= 0);
 	cpus_read_unlock();
 	mutex_unlock(&pv_vmx_lock);
-}
-
-/* The caller VMCLEARed the current VMCS itself (test run). Preemption off. */
-void pv_vmcs_forget_current(void)
-{
-	this_cpu_ptr(&pv_cpus)->cur_vmcs = 0;
 }
 
 static void pv_ipi_invept(void *data)
@@ -340,9 +312,23 @@ void pv_invept_on_cpus(const struct cpumask *mask, u64 eptp)
 	on_each_cpu_mask(mask, pv_ipi_invept, &eptp, 1);
 }
 
-u32 pv_vmx_revision(void)
+u64 pv_vmx_basic(void)
 {
-	return pv_vmcs_revision;
+	return pv_basic;
+}
+
+u64 pv_msr_bitmap(void)
+{
+	return page_to_phys(pv_msr_bitmap_page);
+}
+
+struct page *pv_vmcs_alloc(void)
+{
+	struct page *page = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+
+	if (page)
+		*(u32 *)page_address(page) = vmx_basic_vmcs_revision_id(pv_basic);
+	return page;
 }
 
 void pv_vmx_status(struct pv_status *st)
@@ -430,21 +416,26 @@ static void pv_free_regions(void)
 			pc->vmxon_page = NULL;
 		}
 	}
+	if (pv_msr_bitmap_page)
+		__free_page(pv_msr_bitmap_page);
 }
 
 int pv_vmx_init(void)
 {
-	u64 basic;
 	int cpu, ret;
 
 	if (!boot_cpu_has(X86_FEATURE_VMX))
 		return -ENODEV;
 
-	pv_rdmsr(MSR_IA32_VMX_BASIC, basic);
-	pv_vmcs_revision = basic & 0x7fffffff;
-	if (PV_BASIC_REGION_SIZE(basic) > PAGE_SIZE || (basic & PV_BASIC_32BIT_ADDR))
+	pv_rdmsr(MSR_IA32_VMX_BASIC, pv_basic);
+	if (vmx_basic_vmcs_size(pv_basic) > PAGE_SIZE ||
+	    (pv_basic & VMX_BASIC_32BIT_PHYS_ADDR_ONLY))
 		return -EOPNOTSUPP;
 
+	pv_msr_bitmap_page = alloc_page(GFP_KERNEL);
+	if (!pv_msr_bitmap_page)
+		return -ENOMEM;
+	memset(page_address(pv_msr_bitmap_page), 0xff, PAGE_SIZE);
 	for_each_possible_cpu(cpu) {
 		struct page *page;
 
@@ -453,7 +444,7 @@ int pv_vmx_init(void)
 			pv_free_regions();
 			return -ENOMEM;
 		}
-		*(u32 *)page_address(page) = pv_vmcs_revision;
+		*(u32 *)page_address(page) = vmx_basic_vmcs_revision_id(pv_basic);
 		per_cpu(pv_cpus, cpu).vmxon_page = page;
 		INIT_LIST_HEAD(&per_cpu(pv_cpus, cpu).loaded);
 	}
@@ -477,7 +468,6 @@ void pv_vmx_exit(void)
 	__pv_vmx_disable(true);
 	cpu_emergency_unregister_virt_callback(pv_emergency_vmxoff);
 	unregister_reboot_notifier(&pv_reboot_nb);
-	if (pv_hp_state >= 0)
-		cpuhp_remove_state_nocalls(pv_hp_state);
+	cpuhp_remove_state_nocalls(pv_hp_state);
 	pv_free_regions();
 }

@@ -42,11 +42,8 @@ static DEFINE_SPINLOCK(pv_managed_lock);
 struct pv_fork {
 	struct list_head node;
 	u64 id;
-	struct pv_regs gpr;
-	u64 rip, rsp, rflags, fs_base, gs_base;
-	enum pv_xom_mode xom;
+	struct pv_guest guest;
 	struct maple_tree xo;
-	struct file *runner;
 	struct pv_sigstate sig;		/* a copy */
 	struct pv_sigacts *acts;	/* NULL for a thread */
 	u64 map_ticket;
@@ -57,8 +54,6 @@ struct pv_fork {
 static void pv_fork_free(struct pv_fork *f)
 {
 	mtree_destroy(&f->xo);
-	if (f->runner)
-		fput(f->runner);
 	pv_signal_free_acts(f->acts);
 	kvfree(f);
 }
@@ -103,20 +98,17 @@ static int pv_fork_prepare(struct pv_vcpu *v, u64 flags, u64 stack, u64 tls)
 			pv_fork_free(f);
 			return -ENOMEM;
 		}
-		f->runner = get_file(vm->runner);
 		f->map_ticket = v->map_ticket;
 	}
 	f->sig = v->sig;
 	if ((flags & (CLONE_VM | CLONE_VFORK)) == CLONE_VM)
 		f->sig.alt_sp = f->sig.alt_size = 0, f->sig.alt_flags = SS_DISABLE;
-	f->gpr = v->gpr;
-	f->gpr.rax = 0;
-	f->rip = v->rip;
-	f->rsp = stack ?: v->rsp;
-	f->rflags = v->rflags;
-	f->fs_base = flags & CLONE_SETTLS ? tls : v->fs_base;
-	f->gs_base = v->gs_base;
-	f->xom = vm->xom;
+	f->guest = v->guest;
+	f->guest.gpr.rax = 0;
+	if (stack)
+		f->guest.rsp = stack;
+	if (flags & CLONE_SETTLS)
+		f->guest.fs_base = tls;
 	f->fpu_size = size;
 	memcpy(f->fpu, &v->gfpu.fpstate->regs, size);	/* saved: the guest is not running */
 
@@ -151,12 +143,6 @@ void pv_fork_drop_all(struct pv_vm *vm)
 		pv_fork_free(f);
 }
 
-static bool pv_fork_refuse(struct pv_vcpu *v, long err)
-{
-	v->gpr.rax = err;
-	return false;
-}
-
 /*
  * vfork() and posix_spawn() share the address space until exec. Here the
  * child gets a copy, and the parent still waits. What the child writes is then
@@ -184,23 +170,19 @@ bool pv_relay_fork(struct pv_vcpu *v, struct pv_call *call)
 	if (flags & CLONE_THREAD) {
 		if ((flags & (CLONE_VM | CLONE_SIGHAND | CLONE_FILES | CLONE_VFORK)) !=
 		    (CLONE_VM | CLONE_SIGHAND | CLONE_FILES) || !stack)
-			return pv_fork_refuse(v, -ENOSYS);
+			return pv_relay_done(v, -ENOSYS);
 	} else if ((flags & (CLONE_VM | CLONE_VFORK)) == CLONE_VM ||
 		   (flags & (CLONE_SIGHAND | CLONE_FILES))) {
-		return pv_fork_refuse(v, -ENOSYS);
+		return pv_relay_done(v, -ENOSYS);
 	}
 	if (stack >= TASK_SIZE_MAX || ((flags & CLONE_SETTLS) && tls >= TASK_SIZE_MAX))
-		return pv_fork_refuse(v, -EPERM);
+		return pv_relay_done(v, -EPERM);
 	/* The copy of the memory and that of vm->xo have to match. */
 	if (!(flags & CLONE_THREAD) && v->vm->xom && !pv_map_lock(v))
 		return false;
 	ret = pv_fork_prepare(v, flags, stack, tls);
-	if (ret) {
-		if (v->map_ticket)
-			pv_map_unlock(v->vm, v->map_ticket);
-		v->map_ticket = 0;
-		return pv_fork_refuse(v, ret);
-	}
+	if (ret)
+		return pv_relay_done(v, ret);
 	if (!(flags & CLONE_THREAD))
 		flags &= ~(u64)CLONE_VM;
 
@@ -213,16 +195,11 @@ bool pv_relay_fork(struct pv_vcpu *v, struct pv_call *call)
 	return true;
 }
 
-static int pv_fork_load(struct pv_vcpu *v, const struct pv_fork *f, int fd)
+static int pv_fork_load(struct pv_vcpu *v, const struct pv_fork *f)
 {
 	int ret;
 
-	v->gpr = f->gpr;
-	v->rip = f->rip;
-	v->rsp = f->rsp;
-	v->rflags = f->rflags;
-	v->fs_base = f->fs_base;
-	v->gs_base = f->gs_base;
+	v->guest = f->guest;
 	v->dirty = PV_DIRTY_ALL;
 	if (WARN_ON_ONCE(v->gfpu.fpstate->size != f->fpu_size))
 		return -EINVAL;
@@ -230,7 +207,6 @@ static int pv_fork_load(struct pv_vcpu *v, const struct pv_fork *f, int fd)
 	ret = pv_signal_init(v, &f->sig);
 	if (ret)
 		return ret;
-	v->fd = fd;
 	v->managed = true;
 	return pv_vcpu_adopt(v);
 }
@@ -245,7 +221,7 @@ struct pv_vcpu *pv_thread_child(struct pv_vcpu *first, u64 id)
 		return ERR_PTR(-ESRCH);
 	v = pv_vcpu_new(first->vm);
 	if (!IS_ERR(v)) {
-		ret = pv_fork_load(v, f, first->fd);
+		ret = pv_fork_load(v, f);
 		if (ret) {
 			pv_vcpu_free(v);
 			v = ERR_PTR(ret);
@@ -278,22 +254,22 @@ int pv_fork_child(struct pv_vcpu *parent, u64 id, struct pv_call *call)
 		spin_unlock(&parent->vm->fork_lock);
 		return -ERESTARTNOINTR;
 	}
-	vm->xom = f->xom;
+	vm->xom = parent->vm->xom;
 	ret = mtree_dup(&f->xo, &vm->xo, GFP_KERNEL);
 	if (ret)
 		goto put_vm;
 	swap(vm->acts, f->acts);
-	pv_vm_inherit(vm, f->runner);
+	pv_vm_inherit(vm, parent->vm->runner);
+	vm->fd = parent->vm->fd;
 
 	v = pv_vcpu_new(vm);
 	if (IS_ERR(v)) {
 		ret = PTR_ERR(v);
 		goto put_vm;
 	}
-	ret = pv_fork_load(v, f, parent->fd);
+	ret = pv_fork_load(v, f);
 	if (ret)
 		goto free_vcpu;
-	v->first = true;
 	v->pending = PV_PENDING_CHILD_DUP;
 
 	/* Let the loop move the new vCPU to the number it knows. */
@@ -303,7 +279,7 @@ int pv_fork_child(struct pv_vcpu *parent, u64 id, struct pv_call *call)
 	v->tmp_fd = ret;
 	*call = (struct pv_call) {
 		.nr = __NR_dup3,
-		.arg = { v->tmp_fd, v->fd, O_CLOEXEC },
+		.arg = { v->tmp_fd, vm->fd, O_CLOEXEC },
 	};
 	ret = 0;
 	goto put_vm;
@@ -371,15 +347,6 @@ static struct pv_vm *pv_current_vm(void)
 	return NULL;
 }
 
-static int pv_push_arg(struct linux_binprm *bprm, const char *arg)
-{
-	int ret = copy_string_kernel(arg, bprm);
-
-	if (!ret)
-		bprm->argc++;
-	return ret;
-}
-
 /*
  * Runs first for every exec in the system. Scripts are left to binfmt_script,
  * which comes back here with the interpreter.
@@ -396,7 +363,8 @@ static int pv_load_binary(struct linux_binprm *bprm)
 	struct pv_vcpu *v;
 	struct file *file;
 	char mask[40];
-	int ret;
+	const char *args[] = { bprm->interp, "--exec", mask, NULL, "pv-run" };
+	int ret, i;
 
 	if (!vm)
 		return -ENOEXEC;
@@ -416,19 +384,16 @@ static int pv_load_binary(struct linux_binprm *bprm)
 	/*
 	 * pv-run --xom=MODE --sigmask=HEX --exec PATH, followed by argv as it
 	 * is. The host thread's own mask has the signals with handlers in it.
+	 * The last argument is pushed first.
 	 */
 	snprintf(mask, sizeof(mask), "--sigmask=%llx", v->sig.mask);
-	ret = pv_push_arg(bprm, bprm->interp);
-	if (!ret)
-		ret = pv_push_arg(bprm, "--exec");
-	if (!ret)
-		ret = pv_push_arg(bprm, mask);
-	if (!ret)
-		ret = pv_push_arg(bprm, modes[vm->xom]);
-	if (!ret)
-		ret = pv_push_arg(bprm, "pv-run");
-	if (ret)
-		return ret;
+	args[3] = modes[vm->xom];
+	for (i = 0; i < ARRAY_SIZE(args); i++) {
+		ret = copy_string_kernel(args[i], bprm);
+		if (ret)
+			return ret;
+		bprm->argc++;
+	}
 
 	file = file_clone_open(vm->runner);
 	if (IS_ERR(file))

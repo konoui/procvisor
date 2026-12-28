@@ -60,10 +60,25 @@ static inline void pv_invvpid(u64 type, u16 vpid)
 	asm volatile("invvpid %0, %1" : : "m" (desc), "r" (type) : "cc", "memory");
 }
 
+/* Did this VM exit take an NMI from the host? It is pv_do_nmi_irqoff()'s then. */
+static inline bool pv_exit_is_nmi(u32 reason, u32 intr_info)
+{
+	return (reason & 0xffff) == EXIT_REASON_EXCEPTION_NMI &&
+	       (intr_info & (INTR_INFO_VALID_MASK | INTR_INFO_INTR_TYPE_MASK)) ==
+	       (INTR_INFO_VALID_MASK | INTR_TYPE_NMI_INTR);
+}
+
+static inline u16 pv_store_ldt(void)
+{
+	u16 sel;
+
+	asm volatile("sldt %0" : "=rm" (sel));
+	return sel;
+}
+
 /* pv_vmcs.c */
-bool pv_vmx_true_ctls(void);
 int pv_adjust_ctl(u32 msr, u32 want, u32 required, u32 *out);
-unsigned long pv_fixed_bits(unsigned long val, u32 msr0, u32 msr1);
+int pv_vmcs_guest_const(unsigned long cr0, unsigned long cr4, u16 vpid, u64 eptp);
 int pv_vmcs_host_const(void);
 int pv_vmcs_host_percpu(void);
 

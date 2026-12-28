@@ -42,6 +42,7 @@ struct pv_vm {
 
 	/* Set by PV_IOC_START, inherited on fork: see pv_proc.c. */
 	struct file *runner;		/* pv-run */
+	int fd;				/* the vCPU fd in the process, hidden from the guest */
 	struct list_head node;		/* on pv_managed if there is a runner */
 	struct xarray threads;		/* pid -> vCPU, if there is a runner */
 	struct pv_sigacts *acts;	/* see pv_signal.c */

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
-/* VMCS helpers: control MSR adjustment and host-state fields. */
+/* VMCS helpers: control MSR adjustment, and fields all guests have in common. */
 #include <linux/kernel.h>
+#include <asm/cpu_entry_area.h>
 #include <asm/desc.h>
 #include <asm/msr.h>
 #include <asm/msr-index.h>
@@ -13,23 +14,21 @@
 #include "pv_regs.h"
 #include "pv_vmx_ops.h"
 
-bool pv_vmx_true_ctls(void)
-{
-	u64 basic;
-
-	pv_rdmsr(MSR_IA32_VMX_BASIC, basic);
-	return basic & (1ULL << 55);
-}
+static_assert(PV_VMCS_HOST_RSP == HOST_RSP);
 
 /*
  * Allowed-0 bits (low half) must be 1, allowed-1 bits (high half) may be 1.
- * Fails if a bit in @required cannot be set.
+ * Fails if a bit in @required cannot be set. @msr is the plain one; the
+ * IA32_VMX_TRUE_*_CTLS that replaces it, if there is one, is read instead.
  */
 int pv_adjust_ctl(u32 msr, u32 want, u32 required, u32 *out)
 {
 	u64 v;
 	u32 ctl;
 
+	if (msr >= MSR_IA32_VMX_PINBASED_CTLS && msr <= MSR_IA32_VMX_ENTRY_CTLS &&
+	    (pv_vmx_basic() & VMX_BASIC_TRUE_CTLS))
+		msr += MSR_IA32_VMX_TRUE_PINBASED_CTLS - MSR_IA32_VMX_PINBASED_CTLS;
 	pv_rdmsr(msr, v);
 	ctl = (want | (u32)v) & (u32)(v >> 32);
 	if ((ctl & required) != required) {
@@ -40,7 +39,7 @@ int pv_adjust_ctl(u32 msr, u32 want, u32 required, u32 *out)
 	return 0;
 }
 
-unsigned long pv_fixed_bits(unsigned long val, u32 msr0, u32 msr1)
+static unsigned long pv_fixed_bits(unsigned long val, u32 msr0, u32 msr1)
 {
 	u64 f0, f1;
 
@@ -49,12 +48,57 @@ unsigned long pv_fixed_bits(unsigned long val, u32 msr0, u32 msr1)
 	return (val | f0) & f1;
 }
 
-static unsigned long pv_tss_base(const struct desc_ptr *gdt, u16 tr)
+/*
+ * What is the same for every guest: all exceptions and MSR accesses exit, no
+ * TSC offset, no LDT, no IDT, nothing pending. The guest cannot change
+ * @cr0 and @cr4, which get the bits VMX requires, and reads them as they are
+ * except for CR4.VMXE. VMCS current. The rest is up to the caller: execution
+ * controls, segments, TR base and limit, GDTR, CR3, EFER, RIP, RSP, RFLAGS.
+ */
+int pv_vmcs_guest_const(unsigned long cr0, unsigned long cr4, u16 vpid, u64 eptp)
 {
-	const struct ldttss_desc *d = (void *)(gdt->address + (tr & ~7));
+	int err = 0;
 
-	return d->base0 | ((unsigned long)d->base1 << 16) |
-	       ((unsigned long)d->base2 << 24) | ((unsigned long)d->base3 << 32);
+	cr0 = pv_fixed_bits(cr0, MSR_IA32_VMX_CR0_FIXED0, MSR_IA32_VMX_CR0_FIXED1);
+	cr4 = pv_fixed_bits(cr4, MSR_IA32_VMX_CR4_FIXED0, MSR_IA32_VMX_CR4_FIXED1);
+	err |= pv_vmwrite(GUEST_CR0, cr0);
+	err |= pv_vmwrite(GUEST_CR4, cr4);
+	err |= pv_vmwrite(CR0_GUEST_HOST_MASK, ~0UL);	/* any write exits */
+	err |= pv_vmwrite(CR4_GUEST_HOST_MASK, ~0UL);
+	err |= pv_vmwrite(CR0_READ_SHADOW, cr0);
+	err |= pv_vmwrite(CR4_READ_SHADOW, cr4 & ~X86_CR4_VMXE);
+
+	err |= pv_vmwrite(EXCEPTION_BITMAP, 0xffffffff);
+	err |= pv_vmwrite(PAGE_FAULT_ERROR_CODE_MASK, 0);
+	err |= pv_vmwrite(PAGE_FAULT_ERROR_CODE_MATCH, 0);
+	err |= pv_vmwrite(CR3_TARGET_COUNT, 0);
+	err |= pv_vmwrite(VM_EXIT_MSR_STORE_COUNT, 0);
+	err |= pv_vmwrite(VM_EXIT_MSR_LOAD_COUNT, 0);
+	err |= pv_vmwrite(VM_ENTRY_MSR_LOAD_COUNT, 0);
+	err |= pv_vmwrite(VM_ENTRY_INTR_INFO_FIELD, 0);
+	err |= pv_vmwrite(TSC_OFFSET, 0);
+	err |= pv_vmwrite(VIRTUAL_PROCESSOR_ID, vpid);
+	err |= pv_vmwrite(EPT_POINTER, eptp);
+	err |= pv_vmwrite(MSR_BITMAP, pv_msr_bitmap());
+	err |= pv_vmwrite(VMCS_LINK_POINTER, ~0ULL);
+
+	err |= pv_vmwrite(GUEST_LDTR_SELECTOR, 0);
+	err |= pv_vmwrite(GUEST_LDTR_BASE, 0);
+	err |= pv_vmwrite(GUEST_LDTR_LIMIT, 0);
+	err |= pv_vmwrite(GUEST_LDTR_AR_BYTES, 0x10000);	/* unusable */
+	err |= pv_vmwrite(GUEST_TR_SELECTOR, 0x18);
+	err |= pv_vmwrite(GUEST_TR_AR_BYTES, 0x008b);		/* busy 64-bit TSS */
+	err |= pv_vmwrite(GUEST_IDTR_BASE, 0);
+	err |= pv_vmwrite(GUEST_IDTR_LIMIT, 0);
+	err |= pv_vmwrite(GUEST_DR7, 0x400);
+	err |= pv_vmwrite(GUEST_IA32_DEBUGCTL, 0);
+	err |= pv_vmwrite(GUEST_SYSENTER_CS, 0);
+	err |= pv_vmwrite(GUEST_SYSENTER_ESP, 0);
+	err |= pv_vmwrite(GUEST_SYSENTER_EIP, 0);
+	err |= pv_vmwrite(GUEST_ACTIVITY_STATE, 0);
+	err |= pv_vmwrite(GUEST_INTERRUPTIBILITY_INFO, 0);
+	err |= pv_vmwrite(GUEST_PENDING_DBG_EXCEPTIONS, 0);
+	return err ? -EIO : 0;
 }
 
 /* Host fields that are the same on every CPU. VMCS must be current. */
@@ -97,7 +141,8 @@ int pv_vmcs_host_percpu(void)
 	pv_rdmsr(MSR_IA32_SYSENTER_EIP, eip);
 
 	err |= pv_vmwrite(HOST_GS_BASE, gsbase);
-	err |= pv_vmwrite(HOST_TR_BASE, pv_tss_base(&gdt, native_store_tr()));
+	err |= pv_vmwrite(HOST_TR_BASE,
+			  (unsigned long)&get_cpu_entry_area(smp_processor_id())->tss.x86_tss);
 	err |= pv_vmwrite(HOST_GDTR_BASE, gdt.address);
 	err |= pv_vmwrite(HOST_IDTR_BASE, idt.address);
 	err |= pv_vmwrite(HOST_IA32_SYSENTER_ESP, esp);

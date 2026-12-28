@@ -47,19 +47,19 @@ void rt_print(const char *s)
 	SYS(write, 2, s, rt_strlen(s));
 }
 
-static void print_num(u64 v, unsigned int base)
+/* @v in decimal, up to @end; returns where it starts. */
+static char *to_decimal(char *end, u64 v)
 {
-	char b[24], *p = b + sizeof(b) - 1;
-
-	*p = 0;
 	do
-		*--p = "0123456789abcdef"[v % base];
-	while (v /= base);
-	rt_print(p);
+		*--end = '0' + v % 10;
+	while (v /= 10);
+	return end;
 }
 
 void rt_die(const char *what, const char *arg, long err)
 {
+	char num[24] = "";
+
 	rt_print("pv-run: ");
 	rt_print(what);
 	if (arg) {
@@ -68,7 +68,7 @@ void rt_die(const char *what, const char *arg, long err)
 	}
 	if (err) {
 		rt_print(": errno ");
-		print_num(-err, 10);
+		rt_print(to_decimal(num + sizeof(num) - 1, -err));
 	}
 	rt_print("\n");
 	SYS(exit_group, err == -ENOENT ? 127 : 126);
@@ -101,6 +101,15 @@ static void set_sigmask(const char *hex)
 	SYS(rt_sigprocmask, 2 /* SIG_SETMASK */, &mask, 0, sizeof(mask));
 }
 
+static int open_file(const char *path)
+{
+	long fd = SYS(openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0)
+		rt_die("cannot open", path, fd);
+	return fd;
+}
+
 static int open_program(const char *name, char **envp)
 {
 	static char path[4096];
@@ -111,15 +120,10 @@ static int open_program(const char *name, char **envp)
 	for (n = 0; name[n]; n++)
 		if (name[n] == '/')
 			break;
-	if (name[n]) {
-		fd = SYS(openat, AT_FDCWD, name, O_RDONLY | O_CLOEXEC);
-		if (fd < 0)
-			rt_die("cannot open", name, fd);
-		return fd;
-	}
+	if (name[n])
+		return open_file(name);
 	for (; *envp; envp++)
-		if ((*envp)[0] == 'P' && (*envp)[1] == 'A' && (*envp)[2] == 'T' &&
-		    (*envp)[3] == 'H' && (*envp)[4] == '=')
+		if (starts_with(*envp, "PATH="))
 			p = *envp + 5;
 	if (!p)
 		p = "/usr/bin:/bin";
@@ -145,18 +149,15 @@ static int open_program(const char *name, char **envp)
 /* Process name and command line without pv-run. /proc/self/exe: rt_loop. */
 static void set_identity(int fd, const char *arg0, int name)
 {
-	char link[] = "/proc/self/fd/\0\0\0\0\0\0\0\0\0\0\0";
+	static const char dir[] = "/proc/self/fd/";
+	char buf[sizeof(dir) + 24] = "", *link;
 	static char path[4096];
 	const char *base = path;
-	char num[12];
-	int n = 0, i = 14;
-	long len, v = fd;
+	long len;
+	int i;
 
-	do
-		num[n++] = '0' + v % 10;
-	while (v /= 10);
-	while (n)
-		link[i++] = num[--n];
+	link = to_decimal(buf + sizeof(buf) - 1, fd) - (sizeof(dir) - 1);
+	memcpy(link, dir, sizeof(dir) - 1);
 	len = SYS(readlink, link, path, sizeof(path) - 1);
 	for (i = 0; i < len; i++)
 		if (path[i] == '/')
@@ -337,9 +338,7 @@ __attribute__((noreturn)) void rt_main(u64 *sp)
 		;
 	if (path) {
 		/* The kernel has set the name and AT_EXECFN already. */
-		fd = SYS(openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
-		if (fd < 0)
-			rt_die("cannot open", path, fd);
+		fd = open_file(path);
 	} else {
 		fd = open_program(argv[1], envp);
 	}

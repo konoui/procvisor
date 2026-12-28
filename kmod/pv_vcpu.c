@@ -22,13 +22,13 @@
 #include <linux/kernel.h>
 #include <linux/anon_inodes.h>
 #include <linux/cpumask.h>
-#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/gfp.h>
 #include <linux/idr.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/preempt.h>
+#include <linux/ptrace.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task_stack.h>
@@ -45,8 +45,7 @@
 #include <asm/processor-flags.h>
 #include <asm/special_insns.h>
 #include <asm/tlbflush.h>
-#include <asm/traps.h>
-#include <uapi/asm/kvm.h>	/* UD_VECTOR, PF_VECTOR */
+#include <asm/trapnr.h>
 #include <asm/vmx.h>
 
 #include "pv_vcpu.h"
@@ -60,10 +59,11 @@
 
 struct pv_exit_info {
 	u32 reason;
+	u64 qual;
+	/* Only read for the exits that use them, see pv_vcpu_enter(). */
 	u32 intr_info;
 	u32 intr_err;
 	u32 insn_len;
-	u64 qual;
 	u64 gpa;
 };
 
@@ -74,21 +74,21 @@ static DEFINE_IDA(pv_vpid_ida);
 /* Controls and guest state that never change. VMCS current, IRQs off. */
 static int pv_vcpu_setup_vmcs(struct pv_vcpu *v)
 {
-	bool true_ctls = pv_vmx_true_ctls();
 	u32 pin, cpu, sec, exit, entry;
-	unsigned long cr0, cr4;
+	unsigned long cr4;
 	int err = 0;
 
-	err |= pv_adjust_ctl(true_ctls ? MSR_IA32_VMX_TRUE_PINBASED_CTLS : MSR_IA32_VMX_PINBASED_CTLS,
+	err |= pv_adjust_ctl(MSR_IA32_VMX_PINBASED_CTLS,
 			     PIN_BASED_EXT_INTR_MASK | PIN_BASED_NMI_EXITING,
 			     PIN_BASED_EXT_INTR_MASK | PIN_BASED_NMI_EXITING, &pin);
-	err |= pv_adjust_ctl(true_ctls ? MSR_IA32_VMX_TRUE_PROCBASED_CTLS : MSR_IA32_VMX_PROCBASED_CTLS,
+	err |= pv_adjust_ctl(MSR_IA32_VMX_PROCBASED_CTLS,
 			     CPU_BASED_HLT_EXITING | CPU_BASED_INVLPG_EXITING |
 			     CPU_BASED_MWAIT_EXITING | CPU_BASED_RDPMC_EXITING |
 			     CPU_BASED_CR3_LOAD_EXITING | CPU_BASED_CR8_LOAD_EXITING |
 			     CPU_BASED_CR8_STORE_EXITING | CPU_BASED_MOV_DR_EXITING |
 			     CPU_BASED_UNCOND_IO_EXITING | CPU_BASED_USE_MSR_BITMAPS |
-			     CPU_BASED_MONITOR_EXITING | CPU_BASED_ACTIVATE_SECONDARY_CONTROLS,
+			     CPU_BASED_MONITOR_EXITING | CPU_BASED_ACTIVATE_SECONDARY_CONTROLS |
+			     CPU_BASED_MONITOR_TRAP_FLAG,
 			     CPU_BASED_HLT_EXITING | CPU_BASED_CR3_LOAD_EXITING |
 			     CPU_BASED_CR8_LOAD_EXITING | CPU_BASED_CR8_STORE_EXITING |
 			     CPU_BASED_UNCOND_IO_EXITING | CPU_BASED_USE_MSR_BITMAPS |
@@ -98,58 +98,36 @@ static int pv_vcpu_setup_vmcs(struct pv_vcpu *v)
 			     SECONDARY_EXEC_DESC | SECONDARY_EXEC_ENABLE_RDTSCP |
 			     SECONDARY_EXEC_WBINVD_EXITING | SECONDARY_EXEC_ENCLS_EXITING,
 			     SECONDARY_EXEC_ENABLE_EPT | SECONDARY_EXEC_ENABLE_VPID, &sec);
-	err |= pv_adjust_ctl(true_ctls ? MSR_IA32_VMX_TRUE_EXIT_CTLS : MSR_IA32_VMX_EXIT_CTLS,
+	err |= pv_adjust_ctl(MSR_IA32_VMX_EXIT_CTLS,
 			     VM_EXIT_HOST_ADDR_SPACE_SIZE | VM_EXIT_LOAD_IA32_EFER,
 			     VM_EXIT_HOST_ADDR_SPACE_SIZE | VM_EXIT_LOAD_IA32_EFER, &exit);
-	err |= pv_adjust_ctl(true_ctls ? MSR_IA32_VMX_TRUE_ENTRY_CTLS : MSR_IA32_VMX_ENTRY_CTLS,
+	err |= pv_adjust_ctl(MSR_IA32_VMX_ENTRY_CTLS,
 			     VM_ENTRY_IA32E_MODE | VM_ENTRY_LOAD_IA32_EFER,
 			     VM_ENTRY_IA32E_MODE | VM_ENTRY_LOAD_IA32_EFER, &entry);
 	if (err)
 		return -EOPNOTSUPP;
 
+	/* Only on while a code page is open, see pv_vcpu_sync_vmcs(). */
+	v->has_mtf = cpu & CPU_BASED_MONITOR_TRAP_FLAG;
+	v->cpu_ctl = cpu & ~CPU_BASED_MONITOR_TRAP_FLAG;
+
 	err |= pv_vmwrite(PIN_BASED_VM_EXEC_CONTROL, pin);
-	err |= pv_vmwrite(CPU_BASED_VM_EXEC_CONTROL, cpu);
-	v->cpu_ctl = cpu;
-	if (!pv_adjust_ctl(true_ctls ? MSR_IA32_VMX_TRUE_PROCBASED_CTLS : MSR_IA32_VMX_PROCBASED_CTLS,
-			   CPU_BASED_MONITOR_TRAP_FLAG, 0, &cpu))
-		v->has_mtf = cpu & CPU_BASED_MONITOR_TRAP_FLAG;
+	err |= pv_vmwrite(CPU_BASED_VM_EXEC_CONTROL, v->cpu_ctl);
 	err |= pv_vmwrite(SECONDARY_VM_EXEC_CONTROL, sec);
 	err |= pv_vmwrite(VM_EXIT_CONTROLS, exit);
 	err |= pv_vmwrite(VM_ENTRY_CONTROLS, entry);
 	if (sec & SECONDARY_EXEC_ENCLS_EXITING)
 		err |= pv_vmwrite(ENCLS_EXITING_BITMAP, ~0ULL);
 
-	err |= pv_vmwrite(EXCEPTION_BITMAP, 0xffffffff);	/* every exception exits */
-	err |= pv_vmwrite(PAGE_FAULT_ERROR_CODE_MASK, 0);
-	err |= pv_vmwrite(PAGE_FAULT_ERROR_CODE_MATCH, 0);
-	err |= pv_vmwrite(CR3_TARGET_COUNT, 0);
-	err |= pv_vmwrite(VM_EXIT_MSR_STORE_COUNT, 0);
-	err |= pv_vmwrite(VM_EXIT_MSR_LOAD_COUNT, 0);
-	err |= pv_vmwrite(VM_ENTRY_MSR_LOAD_COUNT, 0);
-	err |= pv_vmwrite(VM_ENTRY_INTR_INFO_FIELD, 0);
-	err |= pv_vmwrite(TSC_OFFSET, 0);
-	err |= pv_vmwrite(VIRTUAL_PROCESSOR_ID, v->vpid);
-	err |= pv_vmwrite(EPT_POINTER, v->vm->ept.eptp);
-	err |= pv_vmwrite(MSR_BITMAP, page_to_phys(v->msr_bitmap));
-	err |= pv_vmwrite(VMCS_LINK_POINTER, ~0ULL);
-
 	/* Guest control registers: like a user process, minus SYSCALL and PKE. */
-	cr0 = pv_fixed_bits(X86_CR0_PE | X86_CR0_MP | X86_CR0_ET | X86_CR0_NE |
-			    X86_CR0_WP | X86_CR0_PG,
-			    MSR_IA32_VMX_CR0_FIXED0, MSR_IA32_VMX_CR0_FIXED1);
 	cr4 = X86_CR4_PAE | X86_CR4_OSFXSR | X86_CR4_OSXMMEXCPT | X86_CR4_VMXE;
 	if (boot_cpu_has(X86_FEATURE_OSXSAVE))
 		cr4 |= X86_CR4_OSXSAVE;
 	if (boot_cpu_has(X86_FEATURE_FSGSBASE))
 		cr4 |= X86_CR4_FSGSBASE;
-	cr4 = pv_fixed_bits(cr4, MSR_IA32_VMX_CR4_FIXED0, MSR_IA32_VMX_CR4_FIXED1);
-	err |= pv_vmwrite(GUEST_CR0, cr0);
+	err |= pv_vmcs_guest_const(X86_CR0_PE | X86_CR0_MP | X86_CR0_ET | X86_CR0_NE |
+				   X86_CR0_WP | X86_CR0_PG, cr4, v->vpid, v->vm->ept.eptp);
 	err |= pv_vmwrite(GUEST_CR3, PV_GPA_INTERNAL);
-	err |= pv_vmwrite(GUEST_CR4, cr4);
-	err |= pv_vmwrite(CR0_GUEST_HOST_MASK, ~0UL);	/* any write exits */
-	err |= pv_vmwrite(CR4_GUEST_HOST_MASK, ~0UL);
-	err |= pv_vmwrite(CR0_READ_SHADOW, cr0);
-	err |= pv_vmwrite(CR4_READ_SHADOW, cr4 & ~X86_CR4_VMXE);
 	err |= pv_vmwrite(GUEST_IA32_EFER, EFER_LME | EFER_LMA | EFER_NX);	/* no SCE */
 
 	err |= pv_vmwrite(GUEST_CS_SELECTOR, __USER_CS);
@@ -171,31 +149,15 @@ static int pv_vcpu_setup_vmcs(struct pv_vcpu *v)
 	err |= pv_vmwrite(GUEST_SS_BASE, 0);
 	err |= pv_vmwrite(GUEST_DS_BASE, 0);
 	err |= pv_vmwrite(GUEST_ES_BASE, 0);
-	err |= pv_vmwrite(GUEST_LDTR_SELECTOR, 0);
-	err |= pv_vmwrite(GUEST_LDTR_BASE, 0);
-	err |= pv_vmwrite(GUEST_LDTR_LIMIT, 0);
-	err |= pv_vmwrite(GUEST_LDTR_AR_BYTES, 0x10000);	/* unusable */
 	/* No GDT/IDT/TSS in guest memory: every exception exits before delivery. */
-	err |= pv_vmwrite(GUEST_TR_SELECTOR, 0x18);
 	err |= pv_vmwrite(GUEST_TR_BASE, 0);
 	/*
 	 * Limit 0: port I/O at CPL3 looks up the I/O bitmap in the TSS, which
 	 * would otherwise be read from the process's own memory at address 0.
 	 */
 	err |= pv_vmwrite(GUEST_TR_LIMIT, 0);
-	err |= pv_vmwrite(GUEST_TR_AR_BYTES, 0x008b);
 	err |= pv_vmwrite(GUEST_GDTR_BASE, 0);
 	err |= pv_vmwrite(GUEST_GDTR_LIMIT, 0);
-	err |= pv_vmwrite(GUEST_IDTR_BASE, 0);
-	err |= pv_vmwrite(GUEST_IDTR_LIMIT, 0);
-	err |= pv_vmwrite(GUEST_DR7, 0x400);
-	err |= pv_vmwrite(GUEST_IA32_DEBUGCTL, 0);
-	err |= pv_vmwrite(GUEST_SYSENTER_CS, 0);
-	err |= pv_vmwrite(GUEST_SYSENTER_ESP, 0);
-	err |= pv_vmwrite(GUEST_SYSENTER_EIP, 0);
-	err |= pv_vmwrite(GUEST_ACTIVITY_STATE, 0);
-	err |= pv_vmwrite(GUEST_INTERRUPTIBILITY_INFO, 0);
-	err |= pv_vmwrite(GUEST_PENDING_DBG_EXCEPTIONS, 0);
 
 	err |= pv_vmcs_host_const();
 	return err ? -EIO : 0;
@@ -312,19 +274,26 @@ static int pv_vcpu_enter(struct pv_vcpu *v, struct pv_exit_info *ex)
 
 	ex->reason = pv_vmread(VM_EXIT_REASON);
 	ex->qual = pv_vmread(EXIT_QUALIFICATION);
-	ex->intr_info = pv_vmread(VM_EXIT_INTR_INFO);
-	ex->intr_err = pv_vmread(VM_EXIT_INTR_ERROR_CODE);
-	ex->insn_len = pv_vmread(VM_EXIT_INSTRUCTION_LEN);
-	ex->gpa = pv_vmread(GUEST_PHYSICAL_ADDRESS);
 	v->rip = pv_vmread(GUEST_RIP);
 	v->rsp = pv_vmread(GUEST_RSP);
 	v->rflags = pv_vmread(GUEST_RFLAGS);
 
-	/* An NMI that hit the guest must be handled now, before IRQs are on. */
-	if ((ex->reason & 0xffff) == EXIT_REASON_EXCEPTION_NMI &&
-	    (ex->intr_info & (INTR_INFO_VALID_MASK | INTR_INFO_INTR_TYPE_MASK)) ==
-	    (INTR_INFO_VALID_MASK | INTR_TYPE_NMI_INTR))
-		pv_do_nmi_irqoff();
+	switch (ex->reason & 0xffff) {
+	case EXIT_REASON_EXCEPTION_NMI:
+		ex->intr_info = pv_vmread(VM_EXIT_INTR_INFO);
+		ex->intr_err = pv_vmread(VM_EXIT_INTR_ERROR_CODE);
+		/* An NMI that hit the guest must be handled now, before IRQs are on. */
+		if (pv_exit_is_nmi(ex->reason, ex->intr_info))
+			pv_do_nmi_irqoff();
+		break;
+	case EXIT_REASON_VMCALL:
+	case EXIT_REASON_CPUID:
+		ex->insn_len = pv_vmread(VM_EXIT_INSTRUCTION_LEN);
+		break;
+	case EXIT_REASON_EPT_VIOLATION:
+		ex->gpa = pv_vmread(GUEST_PHYSICAL_ADDRESS);
+		break;
+	}
 out:
 	/* A pending external interrupt is delivered here (not acked on exit). */
 	local_irq_enable();
@@ -416,7 +385,7 @@ static int pv_vcpu_handle_exit(struct pv_vcpu *v, struct pv_exit_info *ex, struc
 			return 0;
 		}
 		/* SYSCALL with EFER.SCE=0 is #UD at the instruction. */
-		ret = vector == UD_VECTOR ? pv_vcpu_at_syscall(v) : 0;
+		ret = vector == X86_TRAP_UD ? pv_vcpu_at_syscall(v) : 0;
 		if (ret < 0)
 			return ret;
 		if (ret) {
@@ -431,7 +400,7 @@ static int pv_vcpu_handle_exit(struct pv_vcpu *v, struct pv_exit_info *ex, struc
 		run->vector = vector;
 		if (ex->intr_info & INTR_INFO_DELIVER_CODE_MASK)
 			run->error_code = ex->intr_err;
-		if (vector == PF_VECTOR)
+		if (vector == X86_TRAP_PF)
 			run->addr = ex->qual;
 		return 1;
 	}
@@ -523,20 +492,11 @@ static bool pv_canonical(u64 a)
 	return __is_canonical_address(a, 48);
 }
 
-static u16 pv_sldt(void)
-{
-	u16 sel;
-
-	asm volatile("sldt %0" : "=rm" (sel));
-	return sel;
-}
-
 /* Run the guest until it needs something; *run says what. v->lock held. */
 static long pv_vcpu_run_guest(struct pv_vcpu *v, struct pv_run *run)
 {
 	struct pv_exit_info ex;
-	struct desc_ptr gdt;
-	u64 debugctl;
+	u64 debugctl, fs_base;
 	u32 pkru = 0;
 	u16 ds, es, fs, gs;
 	long ret;
@@ -547,13 +507,16 @@ static long pv_vcpu_run_guest(struct pv_vcpu *v, struct pv_run *run)
 	savesegment(es, es);
 	savesegment(fs, fs);
 	savesegment(gs, gs);
-	if (fs || gs || pv_sldt())	/* 64-bit tasks use FS/GS bases, no LDT */
+	if (fs || gs || pv_store_ldt())	/* 64-bit tasks use FS/GS bases, no LDT */
 		return -EOPNOTSUPP;
 	debugctl = get_debugctlmsr();
-	pv_rdmsr(MSR_FS_BASE, v->host_fs_base);
+	pv_rdmsr(MSR_FS_BASE, fs_base);
+	if (fs_base != v->host_fs_base) {
+		v->host_fs_base = fs_base;
+		v->dirty |= PV_HAS_HOST_FS;
+	}
 	if (cpu_feature_enabled(X86_FEATURE_OSPKE))
 		pkru = read_pkru();
-	v->dirty |= PV_HAS_HOST_FS;
 
 	v->stats.runs++;
 
@@ -578,9 +541,7 @@ static long pv_vcpu_run_guest(struct pv_vcpu *v, struct pv_run *run)
 	fpu_swap_kvm_fpstate(&v->gfpu, false);
 
 	preempt_disable();
-	native_store_gdt(&gdt);		/* VM exit left the limit at 0xffff */
-	gdt.size = GDT_SIZE - 1;
-	native_load_gdt(&gdt);
+	load_fixmap_gdt(smp_processor_id());	/* VM exit left the limit at 0xffff */
 	loadsegment(ds, ds);
 	loadsegment(es, es);
 	if (debugctl)
@@ -647,35 +608,12 @@ static long pv_vcpu_start(struct pv_vcpu *v, const struct pv_start __user *ustar
 		if (!ret)
 			ret = pv_vcpu_adopt(v);
 		if (!ret) {
-			v->first = true;
-			v->fd = start.fd;
+			v->vm->fd = start.fd;
 			v->managed = true;
 		}
 	}
 	mutex_unlock(&v->lock);
 	return ret;
-}
-
-/* The guest cannot go on: false if the process ends, like it natively would. */
-static bool pv_vcpu_fault(struct pv_vcpu *v, const struct pv_run *run)
-{
-	int sig = SIGSEGV;
-
-	if (run->exit == PV_EXIT_EXCEPTION) {
-		switch (run->vector) {
-		case DE_VECTOR: case MF_VECTOR: case XM_VECTOR: sig = SIGFPE; break;
-		case DB_VECTOR: case BP_VECTOR: sig = SIGTRAP; break;
-		case UD_VECTOR: sig = SIGILL; break;
-		case AC_VECTOR: sig = SIGBUS; break;
-		}
-	}
-	if (pv_signal_fault(v, sig, run))
-		return true;
-	pr_info_ratelimited(PV_NAME ": %s[%d]: guest stopped: exit %u vector %u reason %u addr 0x%llx rip 0x%llx rsp 0x%llx\n",
-			    current->comm, task_pid_nr(current), run->exit, run->vector,
-			    run->exit_reason, run->addr, v->rip, v->rsp);
-	force_sig(sig);
-	return false;
 }
 
 static void pv_vcpu_set_call(struct pt_regs *regs, const struct pv_call *call)
@@ -694,20 +632,22 @@ int pv_vcpu_adopt(struct pv_vcpu *v)
 	return xa_insert(&v->vm->threads, task_pid_nr(current), v, GFP_KERNEL_ACCOUNT);
 }
 
-static void pv_vcpu_exit(struct pv_vcpu *v)
+/* @first is the one the process's fd refers to. */
+static void pv_vcpu_exit(struct pv_vcpu *first, struct pv_vcpu *v)
 {
 	xa_erase(&v->vm->threads, task_pid_nr(current));
 	v->task = NULL;
-	if (v->first)
+	if (v == first)
 		pv_signal_free(v);	/* the fd still refers to the rest */
 	else
 		pv_vcpu_free(v);
 }
 
 /* See PV_IOC_RESUME in pv_ioctl.h: returns with the next system call to make. */
-static long pv_vcpu_resume(struct pv_vcpu *v, long result)
+static long pv_vcpu_resume(struct pv_vcpu *first, long result)
 {
 	struct pt_regs *regs = current_pt_regs();
+	struct pv_vcpu *v = first;
 	struct pv_call call;
 	bool cancelled;
 	struct pv_run run;
@@ -731,8 +671,6 @@ static long pv_vcpu_resume(struct pv_vcpu *v, long result)
 	}
 	/* All threads come with the fd of the first one. */
 	if (v->task != current) {
-		struct pv_vcpu *first = v;
-
 		v = xa_load(&first->vm->threads, task_pid_nr(current));
 		if (!v)
 			v = pv_thread_child(first, regs->r12);
@@ -746,23 +684,8 @@ static long pv_vcpu_resume(struct pv_vcpu *v, long result)
 	if (!mutex_trylock(&v->lock))
 		return -EBUSY;
 	cancelled = pv_signal_resume(v, regs);
-	if (v->pending != PV_PENDING_NONE) {
-		/* EINTR only if a handler is going to run, else once more. */
-		if (result == -EINTR && pv_relay_repeatable(v))
-			result = -ERESTARTNOHAND;
-		if (cancelled || (result <= -ERESTARTSYS && result >= -ERESTART_RESTARTBLOCK)) {
-			if (pv_relay_interrupted(v, result, cancelled)) {
-				call = v->call;
-				goto make_call;
-			}
-		} else if (pv_relay_end(v, result, &call)) {
-			goto make_call;
-		}
-		if (v->map_ticket) {
-			pv_map_unlock(v->vm, v->map_ticket);
-			v->map_ticket = 0;
-		}
-	}
+	if (pv_relay_result(v, result, cancelled, &call))
+		goto make_call;
 	for (;;) {
 		if (pv_signal_deliver(v)) {
 			ret = -ERESTARTNOINTR;	/* the kernel's turn: kill or stop us */
@@ -784,7 +707,7 @@ static long pv_vcpu_resume(struct pv_vcpu *v, long result)
 		if (ret)
 			goto unlock;
 		if (run.exit != PV_EXIT_SYSCALL) {
-			if (pv_vcpu_fault(v, &run))
+			if (pv_signal_fault(v, &run))
 				continue;
 			ret = -ERESTARTNOINTR;
 			goto unlock;
@@ -800,7 +723,7 @@ make_call:
 unlock:
 	mutex_unlock(&v->lock);
 	if (ret == __NR_exit)
-		pv_vcpu_exit(v);	/* this thread does not come back */
+		pv_vcpu_exit(first, v);	/* this thread does not come back */
 	return ret;
 }
 
@@ -833,12 +756,9 @@ void pv_vcpu_free(struct pv_vcpu *v)
 		pv_vmcs_release(&v->lv);
 	if (v->vmcs)
 		__free_page(v->vmcs);
-	if (v->msr_bitmap)
-		__free_page(v->msr_bitmap);
 	if (v->vpid > 0)
 		ida_free(&pv_vpid_ida, v->vpid);
-	if (v->gfpu_ok)
-		fpu_free_guest_fpstate(&v->gfpu);
+	fpu_free_guest_fpstate(&v->gfpu);
 	pv_vm_put(v->vm);	/* last: keeps VMX on until the VMCS is clear */
 	kfree(v);
 }
@@ -882,14 +802,12 @@ struct pv_vcpu *pv_vcpu_new(struct pv_vm *vm)
 	INIT_LIST_HEAD(&v->lv.node);
 	v->lv.cpu = -1;
 	v->host_cpu = -1;
+	v->dirty = PV_HAS_HOST_FS;
 
 	ret = -ENOMEM;
-	v->vmcs = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
-	v->msr_bitmap = alloc_page(GFP_KERNEL_ACCOUNT);
-	if (!v->vmcs || !v->msr_bitmap)
+	v->vmcs = pv_vmcs_alloc();
+	if (!v->vmcs)
 		goto fail;
-	*(u32 *)page_address(v->vmcs) = pv_vmx_revision();
-	memset(page_address(v->msr_bitmap), 0xff, PAGE_SIZE);	/* every MSR access exits */
 
 	ret = ida_alloc_range(&pv_vpid_ida, 2, 0xffff, GFP_KERNEL);	/* 1: test run */
 	if (ret < 0)
@@ -899,7 +817,6 @@ struct pv_vcpu *pv_vcpu_new(struct pv_vm *vm)
 	ret = -ENOMEM;
 	if (!fpu_alloc_guest_fpstate(&v->gfpu))
 		goto fail;
-	v->gfpu_ok = true;
 	v->lv.pa = page_to_phys(v->vmcs);
 	return v;
 fail:

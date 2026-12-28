@@ -82,15 +82,13 @@ static unsigned long pv_ept_zap_table(struct pv_ept *ept, u64 *table, int level,
 {
 	u64 span = 1ULL << PV_EPT_SHIFT(level);
 	unsigned long n = 0;
-	unsigned int i;
+	u64 i;
 
-	for (i = 0; i < PV_EPT_ENTRIES; i++) {
+	for (i = start > base ? (start - base) >> PV_EPT_SHIFT(level) : 0; i < PV_EPT_ENTRIES; i++) {
 		u64 lo = base + i * span, v;
 
 		if (lo >= end)
 			break;
-		if (lo + span <= start)
-			continue;
 		v = READ_ONCE(table[i]);
 		if (!(v & PV_EPT_RWX))
 			continue;
@@ -110,21 +108,6 @@ unsigned long pv_ept_zap(struct pv_ept *ept, u64 start, u64 end)
 	if (start >= end)
 		return 0;
 	return pv_ept_zap_table(ept, page_address(ept->root), 3, 0, start, end);
-}
-
-u64 pv_ept_lookup(struct pv_ept *ept, u64 gpa)
-{
-	u64 *table = page_address(ept->root);
-	int level;
-
-	for (level = 3; level >= 1; level--) {
-		u64 v = READ_ONCE(table[pv_ept_index(gpa, level)]);
-
-		if (!(v & PV_EPT_RWX))
-			return 0;
-		table = pv_ept_table(v);
-	}
-	return READ_ONCE(table[pv_ept_index(gpa, 0)]);
 }
 
 static void pv_ept_free_table(struct pv_ept *ept, u64 *table, int level)

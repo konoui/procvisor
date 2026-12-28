@@ -70,28 +70,24 @@ static int __init pv_init(void)
 	}
 
 	ret = pv_xom_init();
-	if (ret) {
-		pv_vmx_exit();
-		return ret;
-	}
-
+	if (ret)
+		goto vmx;
 	ret = pv_proc_init();
-	if (ret) {
-		pv_xom_exit();
-		pv_vmx_exit();
-		return ret;
-	}
-
+	if (ret)
+		goto xom;
 	ret = misc_register(&pv_misc);
-	if (ret) {
-		pv_proc_exit();
-		pv_xom_exit();
-		pv_vmx_exit();
-		return ret;
-	}
+	if (ret)
+		goto proc;
 
 	pr_info(PV_NAME ": loaded\n");
 	return 0;
+proc:
+	pv_proc_exit();
+xom:
+	pv_xom_exit();
+vmx:
+	pv_vmx_exit();
+	return ret;
 }
 
 static void __exit pv_exit(void)

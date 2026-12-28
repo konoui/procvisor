@@ -24,4 +24,4 @@ SECTIONS
 	rt_end = .;
 	/DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }
-ASSERT(rt_loop_call - rt_loop_resumed == 5, "PV_LOOP_CALL in kmod/pv_signal.c")
+ASSERT(rt_loop_call - rt_loop_resumed == rt_loop_call_offset, "PV_LOOP_CALL in kmod/pv_loop.h")

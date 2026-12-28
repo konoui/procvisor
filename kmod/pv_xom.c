@@ -37,9 +37,9 @@ void pv_xom_exit(void)
 /* mmap_lock held. */
 static u64 pv_xom_locate(u64 va, char *name, size_t size)
 {
-	struct vm_area_struct *vma = find_vma(current->mm, va);
+	struct vm_area_struct *vma = vma_lookup(current->mm, va);
 
-	if (!vma || va < vma->vm_start || !vma->vm_file)
+	if (!vma || !vma->vm_file)
 		return va;
 	strscpy(name, vma->vm_file->f_path.dentry->d_name.name, size);
 	return va - vma->vm_start + ((u64)vma->vm_pgoff << PAGE_SHIFT);

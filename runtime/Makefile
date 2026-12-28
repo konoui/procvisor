@@ -12,8 +12,8 @@ pv-run: $(OBJS) pv-run.lds
 
 %.o: %.c $(HDRS)
 	$(CC) -I../kmod $(CFLAGS) $(RT_CFLAGS) -c -o $@ $<
-%.o: %.S
-	$(CC) -c -o $@ $<
+%.o: %.S ../kmod/pv_loop.h
+	$(CC) -I../kmod -c -o $@ $<
 
 clean:
 	rm -f pv-run $(OBJS)

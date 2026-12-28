@@ -20,7 +20,6 @@
  */
 #include <linux/kernel.h>
 #include <linux/anon_inodes.h>
-#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/gfp.h>
 #include <linux/mm.h>
@@ -35,11 +34,6 @@
 
 #include "pv.h"
 #include "pv_vcpu.h"
-
-#define PV_PTE_P	BIT_ULL(0)
-#define PV_PTE_RW	BIT_ULL(1)
-#define PV_PTE_US	BIT_ULL(2)
-#define PV_PTE_PS	BIT_ULL(7)
 
 /* ---- layout -------------------------------------------------------------- */
 
@@ -104,10 +98,10 @@ static int pv_vm_build_memory(struct pv_vm *vm)
 		u64 gpa = (u64)k << PV_SLOT_SHIFT;
 
 		pml4[vm->slot_va[k]] = (PV_GPA_INTERNAL + (u64)(1 + k) * PAGE_SIZE) |
-				      PV_PTE_P | PV_PTE_RW | PV_PTE_US;
+				      _PAGE_PRESENT | _PAGE_RW | _PAGE_USER;
 		for (j = 0; j < 512; j++)
-			pdpt[j] = (gpa + (u64)j * SZ_1G) | PV_PTE_P | PV_PTE_RW |
-				  PV_PTE_US | PV_PTE_PS;
+			pdpt[j] = (gpa + (u64)j * SZ_1G) | _PAGE_PRESENT | _PAGE_RW |
+				  _PAGE_USER | _PAGE_PSE;
 	}
 
 	/* The page tables are reachable through the EPT but not through themselves. */
@@ -265,8 +259,8 @@ int pv_vm_fault(struct pv_vm *vm, u64 gpa, u64 va, enum pv_access acc, bool *flu
 	smp_rmb();	/* read the sequence before looking the page up */
 
 	mmap_read_lock(mm);
-	vma = find_vma(mm, va);
-	if (!vma || va < vma->vm_start) {
+	vma = vma_lookup(mm, va);
+	if (!vma) {
 		mmap_read_unlock(mm);
 		return -EFAULT;
 	}

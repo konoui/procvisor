@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #include <asm/unistd.h>
+#include "pv_loop.h"
 
 /* The C headers cannot be used here; main.c checks these. */
 #define RT_IOC_RESUME		0xb733		/* PV_IOC_RESUME */
@@ -44,7 +45,7 @@ rt_leave:
 
 /*
  * The relay loop, copied to a page of its own (see PV_IOC_RESUME). The state
- * is in registers the kernel preserves: rbx.
+ * is in registers the kernel preserves: rbx (see also pv_loop.h).
  */
 	.globl rt_loop, rt_loop_end, rt_loop_resumed, rt_loop_call
 rt_loop:
@@ -69,7 +70,7 @@ rt_loop:
 	mov	%ebx, %edi
 	mov	$RT_IOC_RESUME, %esi
 	syscall				/* run the guest up to a system call */
-	/* The module knows the layout from here, see PV_LOOP_CALL and pv-run.lds. */
+	/* The module knows the layout from here, see pv_loop.h and pv-run.lds. */
 rt_loop_resumed:
 	test	%rax, %rax
 	js	9f
@@ -79,5 +80,7 @@ rt_loop_call:
 	jmp	1b
 9:	ud2
 rt_loop_end:
+	.globl rt_loop_call_offset
+	.set rt_loop_call_offset, PV_LOOP_CALL	/* for pv-run.lds */
 
 	.section .note.GNU-stack, "", @progbits

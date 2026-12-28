@@ -10,14 +10,10 @@
 struct pv_vcpu;
 struct pv_run;
 
-/* Signal numbers are sigset_t bits: one 64-bit word on x86-64. */
-#define PV_SIG(sig)	(1ULL << ((sig) - 1))
-#define PV_NSIG		64
-
-/* Per process, in pv_vm. */
+/* Per process, in pv_vm. A set of signals is one 64-bit word on x86-64. */
 struct pv_sigacts {
 	spinlock_t lock;
-	struct k_sigaction act[PV_NSIG];	/* as the guest sees them */
+	struct k_sigaction act[_NSIG];	/* as the guest sees them */
 	u64 handled;				/* signals with a handler */
 	u64 ignored;				/* explicitly or by default */
 };
@@ -31,8 +27,6 @@ struct pv_sigstate {
 	bool mask_saved;
 	long restart;			/* -ERESTART* of an interrupted call, or 0 */
 	bool resume_block;		/* go on with restart_syscall() */
-	bool unblocked;			/* for the kernel to act on a signal */
-	u64 tty;			/* acts->handled when the host mask was set */
 	u64 alt_sp, alt_size;
 	u32 alt_flags;
 };
@@ -48,7 +42,7 @@ bool pv_signal_resume(struct pv_vcpu *v, struct pt_regs *regs);
 /* Before the guest runs. An error: go to user space, the kernel has work to do. */
 int pv_signal_deliver(struct pv_vcpu *v);
 /* A fault in the guest: true if a handler takes it. */
-bool pv_signal_fault(struct pv_vcpu *v, int sig, const struct pv_run *run);
+bool pv_signal_fault(struct pv_vcpu *v, const struct pv_run *run);
 
 long pv_sys_rt_sigaction(struct pv_vcpu *v, u64 sig, u64 act, u64 oact, u64 size);
 long pv_sys_rt_sigprocmask(struct pv_vcpu *v, u64 how, u64 set, u64 oset, u64 size);

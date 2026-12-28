@@ -7,8 +7,6 @@
 
 #include "pv_regs.h"
 
-#define VMCS_HOST_RSP	0x00006c14
-
 	.text
 
 /*
@@ -31,7 +29,7 @@ SYM_FUNC_START(pv_vmenter)
 	push	%rbx
 	push	%rdi
 
-	mov	$VMCS_HOST_RSP, %rax
+	mov	$PV_VMCS_HOST_RSP, %rax
 	vmwrite	%rsp, %rax
 	jbe	.Lfail
 

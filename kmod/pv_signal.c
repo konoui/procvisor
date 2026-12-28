@@ -39,17 +39,13 @@
 #include <asm/trapnr.h>
 #include <asm/unistd.h>
 
+#include "pv_loop.h"
 #include "pv_vcpu.h"
 
-#define PV_UNBLOCKABLE	(PV_SIG(SIGKILL) | PV_SIG(SIGSTOP))
 /* The tty code looks at the mask: blocked, background jobs get EIO, not a stop. */
-#define PV_TTY		(PV_SIG(SIGTTIN) | PV_SIG(SIGTTOU))
+#define PV_TTY		(sigmask(SIGTTIN) | sigmask(SIGTTOU))
 
 /* ---- pokes ------------------------------------------------------------------- */
-
-/* Offsets in the relay loop from the instruction after PV_IOC_RESUME, see start.S. */
-#define PV_LOOP_CALL	5	/* the SYSCALL that makes the guest's call */
-#define PV_LOOP_CALLED	7
 
 struct pv_poke {
 	refcount_t refs;		/* the vCPU, queued work */
@@ -200,14 +196,20 @@ static void pv_poke_free(struct pv_poke *p)
 
 /* ---- state ------------------------------------------------------------------- */
 
+/* What the host thread should have blocked. */
+static u64 pv_host_mask(const struct pv_vcpu *v)
+{
+	u64 tty = PV_TTY & ~(v->sig.mask | READ_ONCE(v->vm->acts->handled));
+
+	return ~(SIG_KERNEL_ONLY_MASK | tty);
+}
+
 /* The mask or the handlers have changed. */
 static void pv_signal_update(struct pv_vcpu *v)
 {
 	struct pv_sigstate *s = &v->sig;
-	u64 tty = PV_TTY & ~(s->mask | READ_ONCE(v->vm->acts->handled));
-	sigset_t host = { .sig = { ~(PV_UNBLOCKABLE | tty) } };
+	sigset_t host = { .sig = { pv_host_mask(v) } };
 
-	s->tty = READ_ONCE(v->vm->acts->handled);
 	WRITE_ONCE(s->poke->mask, s->mask);
 	sigprocmask(SIG_SETMASK, &host, NULL);
 }
@@ -237,12 +239,12 @@ int pv_signal_init(struct pv_vcpu *v, const struct pv_sigstate *parent)
 		s->mask = current->blocked.sig[0];
 		s->alt_flags = SS_DISABLE;
 		spin_lock_irq(&current->sighand->siglock);
-		for (i = 0; i < PV_NSIG; i++) {
+		for (i = 0; i < _NSIG; i++) {
 			struct k_sigaction *ka = &v->vm->acts->act[i];
 
 			*ka = current->sighand->action[i];
 			if (ka->sa.sa_handler == SIG_IGN || sig_kernel_ignore(i + 1))
-				v->vm->acts->ignored |= PV_SIG(i + 1);
+				v->vm->acts->ignored |= sigmask(i + 1);
 		}
 		spin_unlock_irq(&current->sighand->siglock);
 	}
@@ -288,10 +290,8 @@ bool pv_signal_resume(struct pv_vcpu *v, struct pt_regs *regs)
 
 	p->loop_ip = regs->ip;
 	p->cancelled = false;
-	if (v->sig.unblocked || ((v->sig.tty ^ READ_ONCE(v->vm->acts->handled)) & PV_TTY)) {
-		v->sig.unblocked = false;
+	if (current->blocked.sig[0] != pv_host_mask(v))
 		pv_signal_update(v);
-	}
 	return cancelled;
 }
 
@@ -314,7 +314,7 @@ static void pv_poke_others(struct pv_vcpu *v)
 /* @acts->lock held. */
 static void pv_signal_set_act(struct pv_sigacts *acts, int sig, const struct k_sigaction *ka)
 {
-	const u64 bit = PV_SIG(sig);
+	const u64 bit = sigmask(sig);
 	const bool ign = ka->sa.sa_handler == SIG_IGN ||
 			 (ka->sa.sa_handler == SIG_DFL && sig_kernel_ignore(sig));
 	const bool handler = ka->sa.sa_handler != SIG_IGN && ka->sa.sa_handler != SIG_DFL;
@@ -335,14 +335,14 @@ long pv_sys_rt_sigaction(struct pv_vcpu *v, u64 usig, u64 act, u64 oact, u64 siz
 		return -EINVAL;
 	if (act && copy_from_user(&new.sa, (void __user *)act, sizeof(new.sa)))
 		return -EFAULT;
-	if (sig < 1 || sig > PV_NSIG || (act && (PV_SIG(sig) & PV_UNBLOCKABLE)))
+	if (sig < 1 || sig > _NSIG || (act && (sigmask(sig) & SIG_KERNEL_ONLY_MASK)))
 		return -EINVAL;
 	spin_lock(&acts->lock);
 	old = acts->act[sig - 1];
 	if (act) {
 		handler = new.sa.sa_handler != SIG_DFL && new.sa.sa_handler != SIG_IGN;
 		new.sa.sa_flags &= UAPI_SA_FLAGS;
-		new.sa.sa_mask.sig[0] &= ~PV_UNBLOCKABLE;
+		new.sa.sa_mask.sig[0] &= ~SIG_KERNEL_ONLY_MASK;
 		if (!handler && (new.sa.sa_handler == SIG_IGN || sig_kernel_ignore(sig)))
 			kernel_sigaction(sig, SIG_IGN);	/* forgets pending ones */
 		pv_signal_set_act(acts, sig, &new);
@@ -357,7 +357,7 @@ long pv_sys_rt_sigaction(struct pv_vcpu *v, u64 usig, u64 act, u64 oact, u64 siz
 		spin_unlock_irq(&current->sighand->siglock);
 	}
 	spin_unlock(&acts->lock);
-	if (act && (PV_SIG(sig) & PV_TTY)) {
+	if (act && (sigmask(sig) & PV_TTY)) {
 		pv_signal_update(v);
 		pv_poke_others(v);	/* they have to update their masks */
 	}
@@ -376,7 +376,7 @@ long pv_sys_rt_sigprocmask(struct pv_vcpu *v, u64 how, u64 set, u64 oset, u64 si
 	if (set) {
 		if (get_user(new, (u64 __user *)set))
 			return -EFAULT;
-		new &= ~PV_UNBLOCKABLE;
+		new &= ~SIG_KERNEL_ONLY_MASK;
 		switch ((int)how) {
 		case SIG_BLOCK: s->mask |= new; break;
 		case SIG_UNBLOCK: s->mask &= ~new; break;
@@ -408,7 +408,7 @@ long pv_signal_temp_mask(struct pv_vcpu *v, u64 set, u64 size)
 		return -EFAULT;
 	s->saved_mask = s->mask;
 	s->mask_saved = true;
-	s->mask = new & ~PV_UNBLOCKABLE;
+	s->mask = new & ~SIG_KERNEL_ONLY_MASK;
 	pv_signal_update(v);
 	return 0;
 }
@@ -604,7 +604,7 @@ static int pv_push_frame(struct pv_vcpu *v, int sig, const struct k_sigaction *k
 	s->mask_saved = false;
 	s->mask |= ka->sa.sa_mask.sig[0];
 	if (!(ka->sa.sa_flags & SA_NODEFER))
-		s->mask |= PV_SIG(sig);
+		s->mask |= sigmask(sig);
 	pv_signal_update(v);
 	return 0;
 }
@@ -638,7 +638,7 @@ void pv_sys_rt_sigreturn(struct pv_vcpu *v)
 	v->rsp = sc->sp;
 	v->rflags = pv_guest_rflags(sc->flags);
 	v->dirty |= PV_HAS_RIP | PV_HAS_RSP | PV_HAS_RFLAGS;
-	s->mask = f.uc.uc_sigmask.sig[0] & ~PV_UNBLOCKABLE;
+	s->mask = f.uc.uc_sigmask.sig[0] & ~SIG_KERNEL_ONLY_MASK;
 	pv_signal_update(v);
 	pv_set_altstack(s, v->rsp, &f.uc.uc_stack, 0);	/* errors are ignored natively, too */
 }
@@ -675,7 +675,7 @@ static bool pv_signal_get_act(struct pv_vcpu *v, int sig, struct k_sigaction *ka
 
 	spin_lock(&acts->lock);
 	*ka = acts->act[sig - 1];
-	ret = acts->handled & PV_SIG(sig);
+	ret = acts->handled & sigmask(sig);
 	if (ret && (ka->sa.sa_flags & SA_ONESHOT)) {
 		dfl = *ka;
 		dfl.sa.sa_handler = SIG_DFL;
@@ -701,14 +701,13 @@ int pv_signal_deliver(struct pv_vcpu *v)
 		skip.sig[0] = s->mask | ~(handled | ignored);
 		spin_lock_irq(&current->sighand->siglock);
 		sig = dequeue_signal(&skip, &info, &type);
-		rest = pv_sig_pending() & ~s->mask & ~(handled | ignored | PV_UNBLOCKABLE);
+		rest = pv_sig_pending() & ~s->mask & ~(handled | ignored | SIG_KERNEL_ONLY_MASK);
 		spin_unlock_irq(&current->sighand->siglock);
 		if (!sig) {
 			if (!rest)
 				break;
 			/* The default action: kill or stop, in the kernel's hands. */
-			skip.sig[0] = ~(rest | PV_UNBLOCKABLE);
-			s->unblocked = true;
+			skip.sig[0] = ~(rest | SIG_KERNEL_ONLY_MASK);
 			sigprocmask(SIG_SETMASK, &skip, NULL);
 			return -EINTR;
 		}
@@ -734,17 +733,27 @@ int pv_signal_deliver(struct pv_vcpu *v)
 
 static bool pv_mapped(u64 addr)
 {
-	struct vm_area_struct *vma;
 	bool ret;
 
 	mmap_read_lock(current->mm);
-	vma = find_vma(current->mm, addr);
-	ret = vma && addr >= vma->vm_start;
+	ret = vma_lookup(current->mm, addr);
 	mmap_read_unlock(current->mm);
 	return ret;
 }
 
-bool pv_signal_fault(struct pv_vcpu *v, int sig, const struct pv_run *run)
+/* What the kernel makes of an exception; SIGSEGV with SI_KERNEL if not listed. */
+static const struct { int sig, code; } pv_traps[32] = {
+	[X86_TRAP_DE] = { SIGFPE, FPE_INTDIV },
+	[X86_TRAP_DB] = { SIGTRAP, TRAP_TRACE },
+	[X86_TRAP_BP] = { SIGTRAP, SI_KERNEL },
+	[X86_TRAP_UD] = { SIGILL, ILL_ILLOPN },
+	[X86_TRAP_MF] = { SIGFPE, FPE_FLTUNK },
+	[X86_TRAP_AC] = { SIGBUS, BUS_ADRALN },
+	[X86_TRAP_XF] = { SIGFPE, FPE_FLTUNK },
+};
+
+/* True if a handler of the guest takes it; the caller ends the process if not. */
+static bool pv_fault_handler(struct pv_vcpu *v, const struct pv_run *run, int sig, int code)
 {
 	struct k_sigaction ka;
 	kernel_siginfo_t info;
@@ -755,30 +764,38 @@ bool pv_signal_fault(struct pv_vcpu *v, int sig, const struct pv_run *run)
 	 */
 	if (run->exit != PV_EXIT_EXCEPTION && run->exit != PV_EXIT_MEMFAULT)
 		return false;
-	if ((v->sig.mask & PV_SIG(sig)) || !pv_signal_get_act(v, sig, &ka))
+	if ((v->sig.mask & sigmask(sig)) || !pv_signal_get_act(v, sig, &ka))
 		return false;
 
 	clear_siginfo(&info);
 	info.si_signo = sig;
+	info.si_code = code;
 	if (run->exit == PV_EXIT_MEMFAULT || run->vector == X86_TRAP_PF) {
 		info.si_code = pv_mapped(run->addr) ? SEGV_ACCERR : SEGV_MAPERR;
 		info.si_addr = (void __user *)run->addr;
-	} else {
-		switch (run->vector) {
-		case X86_TRAP_DE: info.si_code = FPE_INTDIV; break;
-		case X86_TRAP_MF:
-		case X86_TRAP_XF: info.si_code = FPE_FLTUNK; break;
-		case X86_TRAP_UD: info.si_code = ILL_ILLOPN; break;
-		case X86_TRAP_DB: info.si_code = TRAP_TRACE; break;
-		case X86_TRAP_AC: info.si_code = BUS_ADRALN; break;
-		default: info.si_code = SI_KERNEL; break;	/* #GP, INT3 */
-		}
-		if (info.si_code != SI_KERNEL)
-			info.si_addr = (void __user *)v->rip;
-		if (run->vector == X86_TRAP_BP) {
-			v->rip++;
-			v->dirty |= PV_HAS_RIP;
-		}
+	} else if (code != SI_KERNEL) {
+		info.si_addr = (void __user *)v->rip;
+	}
+	if (run->exit == PV_EXIT_EXCEPTION && run->vector == X86_TRAP_BP) {
+		v->rip++;
+		v->dirty |= PV_HAS_RIP;
 	}
 	return !pv_push_frame(v, sig, &ka, &info, run);
+}
+
+bool pv_signal_fault(struct pv_vcpu *v, const struct pv_run *run)
+{
+	int sig = SIGSEGV, code = SI_KERNEL;
+
+	if (run->exit == PV_EXIT_EXCEPTION && pv_traps[run->vector & 31].sig) {
+		sig = pv_traps[run->vector & 31].sig;
+		code = pv_traps[run->vector & 31].code;
+	}
+	if (pv_fault_handler(v, run, sig, code))
+		return true;
+	pr_info_ratelimited(PV_NAME ": %s[%d]: guest stopped: exit %u vector %u reason %u addr 0x%llx rip 0x%llx rsp 0x%llx\n",
+			    current->comm, task_pid_nr(current), run->exit, run->vector,
+			    run->exit_reason, run->addr, v->rip, v->rsp);
+	force_sig(sig);
+	return false;
 }

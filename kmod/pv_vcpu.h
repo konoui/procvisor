@@ -40,9 +40,8 @@ struct pv_vcpu {
 	struct pv_vm *vm;		/* holds a reference */
 	struct mutex lock;		/* one RUN at a time */
 	struct pv_loaded_vmcs lv;
-	struct page *vmcs, *msr_bitmap;
+	struct page *vmcs;
 	struct fpu_guest gfpu;
-	bool gfpu_ok;
 	bool ept_flush;			/* INVEPT before the next entry */
 	int vpid;
 	bool vmcs_ready;		/* controls and constant guest state written */
@@ -51,8 +50,10 @@ struct pv_vcpu {
 	u64 host_fs_base;
 
 	/* Guest registers; rip..gs_base are cached VMCS fields (dirty = newer here). */
-	struct pv_regs gpr;
-	u64 rip, rsp, rflags, fs_base, gs_base;
+	struct_group_tagged(pv_guest, guest,
+		struct pv_regs gpr;
+		u64 rip, rsp, rflags, fs_base, gs_base;
+	);
 	unsigned int dirty;
 
 	struct pv_vcpu_stats stats;
@@ -65,10 +66,7 @@ struct pv_vcpu {
 
 	/* After PV_IOC_START, see pv_relay.c. */
 	bool managed;
-	bool first;			/* the process's fd refers to this one */
-	int fd;				/* the first vCPU's, used by all threads */
 	enum pv_pending pending;	/* what to do with the result of the system call */
-	unsigned int close_hi, close_flags;
 	struct pv_call call;		/* the one user space is to make */
 	struct pv_sigstate sig;
 
@@ -100,6 +98,7 @@ struct pv_vcpu *pv_thread_child(struct pv_vcpu *first, u64 id);
 int pv_vcpu_adopt(struct pv_vcpu *v);
 
 /* pv_relay.c */
+bool pv_relay_done(struct pv_vcpu *v, long ret);	/* returns false, for the relay */
 bool pv_map_lock(struct pv_vcpu *v);
 void pv_map_unlock(struct pv_vm *vm, u64 ticket);
 
@@ -109,14 +108,10 @@ void pv_map_unlock(struct pv_vm *vm, u64 ticket);
  * False: done, the result is in v->gpr.rax.
  */
 bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call);
-/* Its result. Same return value: true if one more call is needed. */
-bool pv_relay_end(struct pv_vcpu *v, long result, struct pv_call *call);
 /*
- * The call was interrupted or, if @cancelled, never made. True: make it again
- * as it was; false: v->sig.restart says what to do after signal delivery.
+ * Its result, or no result if it was @cancelled. Same return value: true if one
+ * more call is needed.
  */
-bool pv_relay_interrupted(struct pv_vcpu *v, long result, bool cancelled);
-/* A call that fails with EINTR and may simply be repeated. */
-bool pv_relay_repeatable(const struct pv_vcpu *v);
+bool pv_relay_result(struct pv_vcpu *v, long result, bool cancelled, struct pv_call *call);
 
 #endif /* PV_VCPU_H */

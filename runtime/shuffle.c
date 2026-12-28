@@ -12,19 +12,12 @@
  * the program itself) have to change. The order is known only to pv-run's
  * memory, which is gone before the program starts.
  */
-#include <linux/elf.h>
+#include <elf.h>
 #include <linux/mman.h>
 #include <asm/stat.h>
 
 #include "rt.h"
 
-#define SHT_RELR_		19
-#define R_PC32			2
-#define R_PLT32			4
-#define R_RELATIVE		8
-#define R_GOTPCREL		9
-#define R_GOTPCRELX		41
-#define R_REX_GOTPCRELX		42
 #define ALIGN16(x)		(((x) + 15) & ~15UL)
 #define MAX_FUNCS		8192
 
@@ -67,19 +60,16 @@ static u64 delta(u64 a)
 
 static void add_func(u64 a)
 {
-	u32 i = nr_funcs;
+	u32 i = nr_funcs, j;
 
 	if (nr_funcs == MAX_FUNCS)
 		bad("too many functions");
-	while (i && old_start[i - 1] > a) {
-		old_start[i] = old_start[i - 1];
+	while (i && old_start[i - 1] > a)
 		i--;
-	}
-	if (i && old_start[i - 1] == a) {	/* an alias: undo */
-		for (; i < nr_funcs; i++)
-			old_start[i] = old_start[i + 1];
+	if (i && old_start[i - 1] == a)		/* an alias */
 		return;
-	}
+	for (j = nr_funcs; j > i; j--)
+		old_start[j] = old_start[j - 1];
 	old_start[i] = a;
 	nr_funcs++;
 }
@@ -121,11 +111,11 @@ static void fix_code(const Elf64_Shdr *sec, const Elf64_Rela *r, u64 n, u64 bias
 		int *field;
 
 		switch (ELF64_R_TYPE(r->r_info)) {
-		case R_PC32:
-		case R_PLT32:
-		case R_GOTPCREL:
-		case R_GOTPCRELX:
-		case R_REX_GOTPCRELX:
+		case R_X86_64_PC32:
+		case R_X86_64_PLT32:
+		case R_X86_64_GOTPCREL:
+		case R_X86_64_GOTPCRELX:
+		case R_X86_64_REX_GOTPCRELX:
 			break;
 		default:
 			bad("unexpected relocation in the code");
@@ -171,7 +161,7 @@ u64 rt_shuffle_code(const char *path, int fd, u64 bias)
 		}
 		if (sh[i].sh_type == SHT_SYMTAB)
 			sym = &sh[i];
-		if (sh[i].sh_type == SHT_RELR_)
+		if (sh[i].sh_type == SHT_RELR)
 			bad("SHT_RELR is not supported");
 	}
 	if (!text || !sym || text->sh_type != SHT_PROGBITS)
@@ -222,7 +212,7 @@ u64 rt_shuffle_code(const char *path, int fd, u64 bias)
 			} else if (sh[sh[i].sh_info].sh_flags & SHF_ALLOC) {
 				/* Absolute pointers are in .rela.dyn as well. */
 				for (k = 0; k < n; k++)
-					if (ELF64_R_TYPE(rel[k].r_info) != 1 /* R_X86_64_64 */)
+					if (ELF64_R_TYPE(rel[k].r_info) != R_X86_64_64)
 						bad("unexpected relocation in data");
 			}
 			continue;
@@ -234,7 +224,7 @@ u64 rt_shuffle_code(const char *path, int fd, u64 bias)
 		for (k = 0; k < n && !r; k++) {
 			Elf64_Rela *m = (Elf64_Rela *)(bias + sh[i].sh_addr) + k;
 
-			if (ELF64_R_TYPE(m->r_info) != R_RELATIVE)
+			if (ELF64_R_TYPE(m->r_info) != R_X86_64_RELATIVE)
 				bad("unexpected dynamic relocation");
 			m->r_addend += delta(m->r_addend);
 		}

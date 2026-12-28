@@ -8,9 +8,9 @@
  * are enabled between VM exits so the host keeps servicing them. The
  * process's own memory is not mapped into the guest yet (that is M4).
  *
- * Guest-physical layout (8 pages, mapped 1:1 by guest paging, RWX in EPT):
+ * Guest-physical layout (7 pages, mapped 1:1 by guest paging, RWX in EPT):
  *   0x0000 PML4  0x1000 PDPT  0x2000 PD  0x3000 PT
- *   0x4000 code  0x5000 stack 0x6000 GDT/TSS scratch  0x7000 spare
+ *   0x4000 code  0x5000 stack 0x6000 GDT/TSS scratch
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -31,25 +31,17 @@
 #include <asm/vmx.h>
 
 #include "pv.h"
+#include "pv_ept.h"
 #include "pv_regs.h"
 #include "pv_vmx_ops.h"
 
-static_assert(offsetof(struct pv_regs, rax) == PV_REG_RAX);
-static_assert(offsetof(struct pv_regs, rbx) == PV_REG_RBX);
-static_assert(offsetof(struct pv_regs, rdi) == PV_REG_RDI);
-static_assert(offsetof(struct pv_regs, r15) == PV_REG_R15);
-
-enum { G_PML4, G_PDPT, G_PD, G_PT, G_CODE, G_STACK, G_SCRATCH, G_SPARE, G_NR };
+enum { G_PML4, G_PDPT, G_PD, G_PT, G_CODE, G_STACK, G_SCRATCH, G_NR };
 #define GPA(i)		((u64)(i) << PAGE_SHIFT)
 
 #define PV_HC_PING	1
 #define PV_HC_DONE	2
 #define PV_TEST_VPID	1
 #define PV_MAX_COUNT	10000000ULL
-
-#define EPT_RWX		0x7ULL
-#define EPT_MT_WB	(6ULL << 3)	/* leaf memory type: write-back */
-#define EPTP_WB_4LVL	(6ULL | (3ULL << 3))
 
 /* Guest: loop { rbx++; vmcall(PING) } rcx times, then vmcall(DONE). */
 static const u8 pv_guest_code[] = {
@@ -64,96 +56,72 @@ static const u8 pv_guest_code[] = {
 	0xeb, 0xfd,			/* 0x19: jmp  0x18              */
 };
 
-struct pv_vm {
-	struct page *guest[G_NR];
-	struct page *ept[4];		/* PML4, PDPT, PD, PT */
+struct pv_test_guest {
+	struct page *mem[G_NR];
+	struct pv_ept ept;
 	struct page *vmcs;
-	struct page *msr_bitmap;
-	u64 eptp;
 };
 
 /* ---- guest memory ------------------------------------------------------ */
 
-static void pv_vm_free(struct pv_vm *vm)
+static void pv_guest_free(struct pv_test_guest *g)
 {
 	int i;
 
+	pv_ept_destroy(&g->ept);
 	for (i = 0; i < G_NR; i++)
-		if (vm->guest[i])
-			__free_page(vm->guest[i]);
-	for (i = 0; i < ARRAY_SIZE(vm->ept); i++)
-		if (vm->ept[i])
-			__free_page(vm->ept[i]);
-	if (vm->vmcs)
-		__free_page(vm->vmcs);
-	if (vm->msr_bitmap)
-		__free_page(vm->msr_bitmap);
+		if (g->mem[i])
+			__free_page(g->mem[i]);
+	if (g->vmcs)
+		__free_page(g->vmcs);
 }
 
-static int pv_vm_alloc(struct pv_vm *vm)
+/* On an error, too, pv_guest_free() has to follow. */
+static int pv_guest_build(struct pv_test_guest *g)
 {
-	int i;
+	u64 *pt, *slot;
+	int i, ret;
 
-	for (i = 0; i < G_NR; i++)
-		if (!(vm->guest[i] = alloc_page(GFP_KERNEL | __GFP_ZERO)))
-			return -ENOMEM;
-	for (i = 0; i < ARRAY_SIZE(vm->ept); i++)
-		if (!(vm->ept[i] = alloc_page(GFP_KERNEL | __GFP_ZERO)))
-			return -ENOMEM;
-	if (!(vm->vmcs = alloc_page(GFP_KERNEL | __GFP_ZERO)))
+	g->vmcs = pv_vmcs_alloc();
+	if (!g->vmcs)
 		return -ENOMEM;
-	if (!(vm->msr_bitmap = alloc_page(GFP_KERNEL | __GFP_ZERO)))
-		return -ENOMEM;
-	return 0;
-}
+	ret = pv_ept_init(&g->ept);
+	if (ret)
+		return ret;
+	/* EPT: GPA 0..28K -> the guest pages, RWX, write-back. */
+	for (i = 0; i < G_NR; i++) {
+		g->mem[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (!g->mem[i])
+			return -ENOMEM;
+		slot = pv_ept_prepare(&g->ept, GPA(i));
+		if (IS_ERR(slot))
+			return PTR_ERR(slot);
+		pv_ept_install(&g->ept, slot, page_to_phys(g->mem[i]) | PV_EPT_RWX | PV_EPT_MT_WB);
+	}
 
-static void pv_vm_build(struct pv_vm *vm)
-{
-	u64 *pml4 = page_address(vm->guest[G_PML4]);
-	u64 *pdpt = page_address(vm->guest[G_PDPT]);
-	u64 *pd = page_address(vm->guest[G_PD]);
-	u64 *pt = page_address(vm->guest[G_PT]);
-	u64 *e_pml4 = page_address(vm->ept[0]);
-	u64 *e_pdpt = page_address(vm->ept[1]);
-	u64 *e_pd = page_address(vm->ept[2]);
-	u64 *e_pt = page_address(vm->ept[3]);
-	int i;
-
-	/* Guest paging: VA 0..32K -> GPA 0..32K, present + writable. */
-	pml4[0] = GPA(G_PDPT) | 0x3;
-	pdpt[0] = GPA(G_PD) | 0x3;
-	pd[0] = GPA(G_PT) | 0x3;
+	/* Guest paging: VA 0..28K -> GPA 0..28K, present + writable. */
+	*(u64 *)page_address(g->mem[G_PML4]) = GPA(G_PDPT) | 0x3;
+	*(u64 *)page_address(g->mem[G_PDPT]) = GPA(G_PD) | 0x3;
+	*(u64 *)page_address(g->mem[G_PD]) = GPA(G_PT) | 0x3;
+	pt = page_address(g->mem[G_PT]);
 	for (i = 0; i < G_NR; i++)
 		pt[i] = GPA(i) | 0x3;
 
-	memcpy(page_address(vm->guest[G_CODE]), pv_guest_code, sizeof(pv_guest_code));
-
-	/* EPT: GPA 0..32K -> the guest pages, RWX, write-back. */
-	e_pml4[0] = page_to_phys(vm->ept[1]) | EPT_RWX;
-	e_pdpt[0] = page_to_phys(vm->ept[2]) | EPT_RWX;
-	e_pd[0] = page_to_phys(vm->ept[3]) | EPT_RWX;
-	for (i = 0; i < G_NR; i++)
-		e_pt[i] = page_to_phys(vm->guest[i]) | EPT_RWX | EPT_MT_WB;
-	vm->eptp = page_to_phys(vm->ept[0]) | EPTP_WB_4LVL;
-
-	/* Every RDMSR/WRMSR exits. */
-	memset(page_address(vm->msr_bitmap), 0xff, PAGE_SIZE);
-
-	*(u32 *)page_address(vm->vmcs) = pv_vmx_revision();
+	memcpy(page_address(g->mem[G_CODE]), pv_guest_code, sizeof(pv_guest_code));
+	return 0;
 }
 
 /* ---- VMCS setup -------------------------------------------------------- */
 
-static int pv_setup_controls(struct pv_vm *vm)
+static int pv_setup_controls(void)
 {
-	bool true_ctls = pv_vmx_true_ctls();
 	u32 pin, cpu, sec, exit, entry;
 	int err = 0;
 
-	err |= pv_adjust_ctl(true_ctls ? MSR_IA32_VMX_TRUE_PINBASED_CTLS : MSR_IA32_VMX_PINBASED_CTLS,
+	err |= pv_adjust_ctl(MSR_IA32_VMX_PINBASED_CTLS,
 			     PIN_BASED_EXT_INTR_MASK | PIN_BASED_NMI_EXITING,
 			     PIN_BASED_EXT_INTR_MASK | PIN_BASED_NMI_EXITING, &pin);
-	err |= pv_adjust_ctl(true_ctls ? MSR_IA32_VMX_TRUE_PROCBASED_CTLS : MSR_IA32_VMX_PROCBASED_CTLS,
+	err |= pv_adjust_ctl(MSR_IA32_VMX_PROCBASED_CTLS,
 			     CPU_BASED_HLT_EXITING | CPU_BASED_UNCOND_IO_EXITING |
 			     CPU_BASED_USE_MSR_BITMAPS | CPU_BASED_MWAIT_EXITING |
 			     CPU_BASED_MONITOR_EXITING | CPU_BASED_ACTIVATE_SECONDARY_CONTROLS,
@@ -162,10 +130,10 @@ static int pv_setup_controls(struct pv_vm *vm)
 	err |= pv_adjust_ctl(MSR_IA32_VMX_PROCBASED_CTLS2,
 			     SECONDARY_EXEC_ENABLE_EPT | SECONDARY_EXEC_ENABLE_VPID,
 			     SECONDARY_EXEC_ENABLE_EPT | SECONDARY_EXEC_ENABLE_VPID, &sec);
-	err |= pv_adjust_ctl(true_ctls ? MSR_IA32_VMX_TRUE_EXIT_CTLS : MSR_IA32_VMX_EXIT_CTLS,
+	err |= pv_adjust_ctl(MSR_IA32_VMX_EXIT_CTLS,
 			     VM_EXIT_HOST_ADDR_SPACE_SIZE | VM_EXIT_LOAD_IA32_EFER | VM_EXIT_SAVE_IA32_EFER,
 			     VM_EXIT_HOST_ADDR_SPACE_SIZE | VM_EXIT_LOAD_IA32_EFER, &exit);
-	err |= pv_adjust_ctl(true_ctls ? MSR_IA32_VMX_TRUE_ENTRY_CTLS : MSR_IA32_VMX_ENTRY_CTLS,
+	err |= pv_adjust_ctl(MSR_IA32_VMX_ENTRY_CTLS,
 			     VM_ENTRY_IA32E_MODE | VM_ENTRY_LOAD_IA32_EFER,
 			     VM_ENTRY_IA32E_MODE | VM_ENTRY_LOAD_IA32_EFER, &entry);
 	if (err)
@@ -176,45 +144,18 @@ static int pv_setup_controls(struct pv_vm *vm)
 	err |= pv_vmwrite(SECONDARY_VM_EXEC_CONTROL, sec);
 	err |= pv_vmwrite(VM_EXIT_CONTROLS, exit);
 	err |= pv_vmwrite(VM_ENTRY_CONTROLS, entry);
-
-	err |= pv_vmwrite(EXCEPTION_BITMAP, 0xffffffff);	/* every guest exception exits */
-	err |= pv_vmwrite(PAGE_FAULT_ERROR_CODE_MASK, 0);
-	err |= pv_vmwrite(PAGE_FAULT_ERROR_CODE_MATCH, 0);
-	err |= pv_vmwrite(CR3_TARGET_COUNT, 0);
-	err |= pv_vmwrite(VM_EXIT_MSR_STORE_COUNT, 0);
-	err |= pv_vmwrite(VM_EXIT_MSR_LOAD_COUNT, 0);
-	err |= pv_vmwrite(VM_ENTRY_MSR_LOAD_COUNT, 0);
-	err |= pv_vmwrite(VM_ENTRY_INTR_INFO_FIELD, 0);
-	err |= pv_vmwrite(VM_ENTRY_EXCEPTION_ERROR_CODE, 0);
-	err |= pv_vmwrite(VM_ENTRY_INSTRUCTION_LEN, 0);
-	err |= pv_vmwrite(TSC_OFFSET, 0);
-	err |= pv_vmwrite(VIRTUAL_PROCESSOR_ID, PV_TEST_VPID);
-	err |= pv_vmwrite(EPT_POINTER, vm->eptp);
-	err |= pv_vmwrite(MSR_BITMAP, page_to_phys(vm->msr_bitmap));
-	err |= pv_vmwrite(VMCS_LINK_POINTER, ~0ULL);
 	return err ? -EIO : 0;
 }
 
-static int pv_setup_guest(void)
+static int pv_setup_guest(struct pv_test_guest *g)
 {
-	unsigned long cr0, cr4;
 	int err = 0;
 
-	cr0 = pv_fixed_bits(X86_CR0_PE | X86_CR0_ET | X86_CR0_NE | X86_CR0_PG,
-			    MSR_IA32_VMX_CR0_FIXED0, MSR_IA32_VMX_CR0_FIXED1);
-	cr4 = pv_fixed_bits(X86_CR4_PAE | X86_CR4_VMXE,
-			    MSR_IA32_VMX_CR4_FIXED0, MSR_IA32_VMX_CR4_FIXED1);
-
-	err |= pv_vmwrite(GUEST_CR0, cr0);
+	err |= pv_vmcs_guest_const(X86_CR0_PE | X86_CR0_ET | X86_CR0_NE | X86_CR0_PG,
+				   X86_CR4_PAE | X86_CR4_VMXE, PV_TEST_VPID, g->ept.eptp);
 	err |= pv_vmwrite(GUEST_CR3, GPA(G_PML4));
-	err |= pv_vmwrite(GUEST_CR4, cr4);
-	/* The guest may not change CR0/CR4; reads return these values. */
-	err |= pv_vmwrite(CR0_GUEST_HOST_MASK, ~0UL);
-	err |= pv_vmwrite(CR4_GUEST_HOST_MASK, ~0UL);
-	err |= pv_vmwrite(CR0_READ_SHADOW, cr0);
-	err |= pv_vmwrite(CR4_READ_SHADOW, cr4 & ~X86_CR4_VMXE);
 
-	/* 64-bit code segment, flat data segments, busy 64-bit TSS. */
+	/* 64-bit code segment, flat data segments, 64-bit TSS. */
 	err |= pv_vmwrite(GUEST_CS_SELECTOR, 0x08);
 	err |= pv_vmwrite(GUEST_CS_BASE, 0);
 	err |= pv_vmwrite(GUEST_CS_LIMIT, 0xffffffff);
@@ -232,31 +173,15 @@ static int pv_setup_guest(void)
 	PV_DATA_SEG(FS);
 	PV_DATA_SEG(GS);
 #undef PV_DATA_SEG
-	err |= pv_vmwrite(GUEST_LDTR_SELECTOR, 0);
-	err |= pv_vmwrite(GUEST_LDTR_BASE, 0);
-	err |= pv_vmwrite(GUEST_LDTR_LIMIT, 0);
-	err |= pv_vmwrite(GUEST_LDTR_AR_BYTES, 0x10000);	/* unusable */
-	err |= pv_vmwrite(GUEST_TR_SELECTOR, 0x18);
 	err |= pv_vmwrite(GUEST_TR_BASE, GPA(G_SCRATCH) + 0x100);
 	err |= pv_vmwrite(GUEST_TR_LIMIT, 0x67);
-	err |= pv_vmwrite(GUEST_TR_AR_BYTES, 0x008b);
 	err |= pv_vmwrite(GUEST_GDTR_BASE, GPA(G_SCRATCH));
 	err |= pv_vmwrite(GUEST_GDTR_LIMIT, 0x1f);
-	err |= pv_vmwrite(GUEST_IDTR_BASE, 0);
-	err |= pv_vmwrite(GUEST_IDTR_LIMIT, 0);
 
 	err |= pv_vmwrite(GUEST_RIP, GPA(G_CODE));
 	err |= pv_vmwrite(GUEST_RSP, GPA(G_STACK) + PAGE_SIZE);
 	err |= pv_vmwrite(GUEST_RFLAGS, X86_EFLAGS_FIXED);
-	err |= pv_vmwrite(GUEST_DR7, 0x400);
-	err |= pv_vmwrite(GUEST_IA32_DEBUGCTL, 0);
 	err |= pv_vmwrite(GUEST_IA32_EFER, EFER_LME | EFER_LMA);
-	err |= pv_vmwrite(GUEST_SYSENTER_CS, 0);
-	err |= pv_vmwrite(GUEST_SYSENTER_ESP, 0);
-	err |= pv_vmwrite(GUEST_SYSENTER_EIP, 0);
-	err |= pv_vmwrite(GUEST_ACTIVITY_STATE, 0);
-	err |= pv_vmwrite(GUEST_INTERRUPTIBILITY_INFO, 0);
-	err |= pv_vmwrite(GUEST_PENDING_DBG_EXCEPTIONS, 0);
 	return err ? -EIO : 0;
 }
 
@@ -304,9 +229,7 @@ static void pv_run(struct pv_test_run *r)
 		reason = pv_vmread(VM_EXIT_REASON);
 
 		/* An NMI that hit the guest must be handled right away, IRQs off. */
-		if ((reason & 0xffff) == EXIT_REASON_EXCEPTION_NMI &&
-		    (pv_vmread(VM_EXIT_INTR_INFO) & (INTR_INFO_VALID_MASK | INTR_INFO_INTR_TYPE_MASK)) ==
-		    (INTR_INFO_VALID_MASK | INTR_TYPE_NMI_INTR)) {
+		if (pv_exit_is_nmi(reason, pv_vmread(VM_EXIT_INTR_INFO))) {
 			pv_do_nmi_irqoff();
 			local_irq_enable();
 			r->nmi_exits++;
@@ -364,32 +287,25 @@ static void pv_load_ldt(u16 sel)
 	asm volatile("lldt %0" : : "rm" (sel));
 }
 
-static u16 pv_store_ldt(void)
-{
-	u16 sel;
-
-	asm volatile("sldt %0" : "=rm" (sel));
-	return sel;
-}
-
 long pv_test_run(struct pv_test_run *r)
 {
-	struct pv_vm vm = {};
+	struct pv_test_guest g = {};
 	struct desc_ptr gdt, idt;
 	u64 debugctl;
 	u16 ds, es, fs, gs, ldt;
 	int cpu, ret;
 	u64 count = r->count;
+	struct pv_loaded_vmcs lv = { .node = LIST_HEAD_INIT(lv.node), .cpu = -1 };
+	bool moved;
 
 	if (count < 1 || count > PV_MAX_COUNT)
 		return -EINVAL;
 	memset(r, 0, sizeof(*r));
 	r->count = count;
 
-	ret = pv_vm_alloc(&vm);
+	ret = pv_guest_build(&g);
 	if (ret)
 		goto free;
-	pv_vm_build(&vm);
 
 	ret = pv_vmx_get();
 	if (ret)
@@ -412,17 +328,18 @@ long pv_test_run(struct pv_test_run *r)
 	store_idt(&idt);
 	debugctl = get_debugctlmsr();
 
-	ret = pv_vmclear(page_to_phys(vm.vmcs));
-	if (!ret)
-		ret = pv_vmptrld(page_to_phys(vm.vmcs));
+	lv.pa = page_to_phys(g.vmcs);
+	local_irq_disable();
+	ret = pv_vmclear(lv.pa) ?: pv_vmcs_activate(&lv, &moved);
+	local_irq_enable();
 	if (ret) {
-		pr_err(PV_NAME ": cpu%d: VMCLEAR/VMPTRLD failed\n", cpu);
+		pr_err(PV_NAME ": cpu%d: cannot activate the VMCS: %d\n", cpu, ret);
 		goto unlock;
 	}
-	pv_invept(VMX_EPT_EXTENT_CONTEXT, vm.eptp);
+	pv_invept(VMX_EPT_EXTENT_CONTEXT, g.ept.eptp);
 	pv_invvpid(VMX_VPID_EXTENT_SINGLE_CONTEXT, PV_TEST_VPID);
 
-	ret = pv_setup_controls(&vm);
+	ret = pv_setup_controls();
 	if (!ret)
 		ret = pv_vmcs_host_const();
 	if (!ret)
@@ -435,7 +352,7 @@ long pv_test_run(struct pv_test_run *r)
 		      pv_vmwrite(HOST_CR4, cr4_read_shadow());
 	}
 	if (!ret)
-		ret = pv_setup_guest();
+		ret = pv_setup_guest(&g);
 	if (ret) {
 		pr_err(PV_NAME ": cpu%d: VMCS setup failed: %d\n", cpu, ret);
 	} else {
@@ -444,9 +361,7 @@ long pv_test_run(struct pv_test_run *r)
 	}
 
 	/* Leave nothing cached for a later VMCS/EPTP that reuses these pages. */
-	pv_vmclear(page_to_phys(vm.vmcs));
-	pv_vmcs_forget_current();
-	pv_invept(VMX_EPT_EXTENT_CONTEXT, vm.eptp);
+	pv_invept(VMX_EPT_EXTENT_CONTEXT, g.ept.eptp);
 	pv_invvpid(VMX_VPID_EXTENT_SINGLE_CONTEXT, PV_TEST_VPID);
 
 	/* VM exit reset these: GDTR/IDTR limits, LDTR, DS/ES, DEBUGCTL, TSS limit. */
@@ -468,8 +383,9 @@ long pv_test_run(struct pv_test_run *r)
 			r->elapsed_ns);
 unlock:
 	preempt_enable();
+	pv_vmcs_release(&lv);
 	pv_vmx_put();
 free:
-	pv_vm_free(&vm);
+	pv_guest_free(&g);
 	return ret;
 }

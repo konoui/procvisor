@@ -15,11 +15,7 @@
  *  - what acts on the host thread instead of the guest is emulated.
  */
 #include <linux/kernel.h>
-#include <linux/fdtable.h>
-#include <linux/file.h>
-#include <linux/fs.h>
 #include <linux/err.h>
-#include <linux/magic.h>
 #include <linux/mman.h>
 #include <uapi/linux/shm.h>
 #include <linux/mm.h>
@@ -92,7 +88,7 @@ static int pv_relay_mapped(struct pv_vcpu *v, u64 result)
 	return 0;
 }
 
-static bool pv_relay_done(struct pv_vcpu *v, long ret)
+bool pv_relay_done(struct pv_vcpu *v, long ret)
 {
 	v->pending = PV_PENDING_NONE;
 	v->gpr.rax = ret;
@@ -100,27 +96,9 @@ static bool pv_relay_done(struct pv_vcpu *v, long ret)
 }
 
 /*
- * Calls that wait with another signal mask. The mask of the host thread is the
- * module's business, so the kernel gets the call without one.
- */
-static bool pv_relay_with_mask(struct pv_vcpu *v, struct pv_call *call, u64 set, u64 size)
-{
-	long ret = pv_signal_temp_mask(v, set, size);
-
-	if (ret)
-		return pv_relay_done(v, ret);
-	if (pv_signal_waiting(v)) {		/* do not even start to wait */
-		v->sig.restart = -ERESTARTNOHAND;
-		v->pending = PV_PENDING_NONE;
-		return false;
-	}
-	return true;
-}
-
-/*
  * Wait for our turn to change mappings. False: a signal came first, the guest
- * has to make the call again. The turn ends in pv_vcpu_resume(), so it is not a
- * mutex; nobody holds it for longer than the process lives.
+ * has to make the call again. The turn ends in pv_relay_finished(), so it is not
+ * a mutex; nobody holds it for longer than the process lives.
  */
 bool pv_map_lock(struct pv_vcpu *v)
 {
@@ -132,11 +110,8 @@ bool pv_map_lock(struct pv_vcpu *v)
 	if (ok)
 		v->map_ticket = vm->map_ticket = ++vm->map_last;
 	spin_unlock(&vm->map_wait.lock);
-	if (!ok) {
-		v->rip -= 2;
-		v->dirty |= PV_HAS_RIP;
-		v->pending = PV_PENDING_NONE;
-	}
+	if (!ok)
+		v->sig.restart = -ERESTARTNOINTR;
 	return ok;
 }
 
@@ -151,13 +126,6 @@ void pv_map_unlock(struct pv_vm *vm, u64 ticket)
 	spin_unlock(&vm->map_wait.lock);
 }
 
-static bool pv_relay_done_unlock(struct pv_vcpu *v, long ret)
-{
-	pv_map_unlock(v->vm, v->map_ticket);
-	v->map_ticket = 0;
-	return pv_relay_done(v, ret);
-}
-
 static bool pv_relay_pass(struct pv_vcpu *v, struct pv_call *call, enum pv_pending pending)
 {
 	*call = (struct pv_call) {
@@ -168,14 +136,36 @@ static bool pv_relay_pass(struct pv_vcpu *v, struct pv_call *call, enum pv_pendi
 	return true;
 }
 
+/*
+ * Calls that wait with another signal mask. The mask of the host thread is the
+ * module's business, so the kernel gets the call without one (@mask_arg).
+ */
+static bool pv_relay_with_mask(struct pv_vcpu *v, struct pv_call *call, u64 set, u64 size,
+			       unsigned int mask_arg)
+{
+	long ret = pv_signal_temp_mask(v, set, size);
+
+	if (ret)
+		return pv_relay_done(v, ret);
+	if (pv_signal_waiting(v)) {		/* do not even start to wait */
+		v->sig.restart = -ERESTARTNOHAND;
+		return false;
+	}
+	pv_relay_pass(v, call, PV_PENDING_RESULT);
+	call->arg[mask_arg] = 0;
+	return true;
+}
+
 /* close_range() that leaves our fd out: first below it, then above. */
 static bool pv_relay_close_above(struct pv_vcpu *v, struct pv_call *call)
 {
-	if (v->fd >= v->close_hi)
+	u32 hi = v->gpr.rsi, flags = v->gpr.rdx, fd = v->vm->fd;
+
+	if (fd >= hi)
 		return pv_relay_done(v, 0);
 	*call = (struct pv_call) {
 		.nr = __NR_close_range,
-		.arg = { v->fd + 1, v->close_hi, v->close_flags },
+		.arg = { fd + 1, hi, flags },
 	};
 	v->pending = PV_PENDING_CLOSE_ABOVE;
 	return true;
@@ -183,12 +173,10 @@ static bool pv_relay_close_above(struct pv_vcpu *v, struct pv_call *call)
 
 static bool pv_relay_close_range(struct pv_vcpu *v, struct pv_call *call)
 {
-	u32 lo = v->gpr.rdi, hi = v->gpr.rsi, fd = v->fd;
+	u32 lo = v->gpr.rdi, hi = v->gpr.rsi, fd = v->vm->fd;
 
 	if (lo > hi || fd < lo || fd > hi)
 		return pv_relay_pass(v, call, PV_PENDING_RESULT);
-	v->close_hi = hi;
-	v->close_flags = v->gpr.rdx;
 	if (lo == fd)
 		return pv_relay_close_above(v, call);
 	pv_relay_pass(v, call, PV_PENDING_CLOSE_RANGE);
@@ -196,7 +184,7 @@ static bool pv_relay_close_range(struct pv_vcpu *v, struct pv_call *call)
 	return true;
 }
 
-bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call)
+static bool pv_relay_start(struct pv_vcpu *v, struct pv_call *call)
 {
 	u64 a = v->gpr.rdi, b = v->gpr.rsi;
 	u32 nr = v->gpr.rax;
@@ -250,7 +238,7 @@ bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call)
 			return false;
 		/* Since 6.17 one call can move several mappings, code and data. */
 		if (nr == __NR_mremap && !pv_vm_xo_uniform(v->vm, v->gpr.rdi, v->gpr.rsi))
-			return pv_relay_done_unlock(v, -EFAULT);
+			return pv_relay_done(v, -EFAULT);
 		pv_relay_pass(v, call, PV_PENDING_MAP);
 		if ((nr == __NR_mmap || nr == __NR_mprotect) && pv_wants_xo(v, v->gpr.rdx))
 			call->arg[2] = PROT_NONE;
@@ -286,38 +274,28 @@ bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call)
 		return pv_relay_done(v, pv_sys_rt_sigpending(v, a, b));
 	case __NR_rt_sigreturn:
 		pv_sys_rt_sigreturn(v);
-		v->pending = PV_PENDING_NONE;
 		return false;
 	case __NR_rt_sigsuspend:
-		if (!pv_relay_with_mask(v, call, a, b))
+		if (!pv_relay_with_mask(v, call, a, b, 0))
 			return false;
 		*call = (struct pv_call) { .nr = __NR_pause };
-		v->pending = PV_PENDING_RESULT;
 		return true;
 	case __NR_ppoll:
 		if (!v->gpr.r10)
 			break;
-		if (!pv_relay_with_mask(v, call, v->gpr.r10, v->gpr.r8))
-			return false;
-		pv_relay_pass(v, call, PV_PENDING_RESULT);
-		call->arg[3] = 0;
-		return true;
+		return pv_relay_with_mask(v, call, v->gpr.r10, v->gpr.r8, 3);
 	case __NR_epoll_pwait:
 	case __NR_epoll_pwait2:
 		if (!v->gpr.r8)
 			break;
-		if (!pv_relay_with_mask(v, call, v->gpr.r8, v->gpr.r9))
-			return false;
-		pv_relay_pass(v, call, PV_PENDING_RESULT);
-		call->arg[4] = 0;
-		return true;
+		return pv_relay_with_mask(v, call, v->gpr.r8, v->gpr.r9, 4);
 	case __NR_pselect6:
 		if (!v->gpr.r9)
 			break;
 		if (copy_from_user(set, (void __user *)v->gpr.r9, sizeof(set)))
 			return pv_relay_done(v, -EFAULT);
-		if (set[0] && !pv_relay_with_mask(v, call, set[0], set[1]))
-			return false;
+		if (set[0])
+			return pv_relay_with_mask(v, call, set[0], set[1], 5);
 		pv_relay_pass(v, call, PV_PENDING_RESULT);
 		call->arg[5] = 0;
 		return true;
@@ -335,12 +313,12 @@ bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call)
 	case __NR_close:
 	case __NR_dup:
 	case __NR_fcntl:
-		if ((int)a == v->fd)
+		if ((int)a == v->vm->fd)
 			return pv_relay_done(v, -EBADF);
 		break;
 	case __NR_dup2:
 	case __NR_dup3:
-		if ((int)a == v->fd || (int)b == v->fd)
+		if ((int)a == v->vm->fd || (int)b == v->vm->fd)
 			return pv_relay_done(v, -EBADF);
 		break;
 	case __NR_close_range:
@@ -349,7 +327,7 @@ bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call)
 	return pv_relay_pass(v, call, PV_PENDING_RESULT);
 }
 
-bool pv_relay_repeatable(const struct pv_vcpu *v)
+static bool pv_relay_repeatable(const struct pv_vcpu *v)
 {
 	switch ((u32)v->gpr.rax) {
 	case __NR_epoll_wait:
@@ -375,7 +353,7 @@ bool pv_relay_repeatable(const struct pv_vcpu *v)
 	return false;
 }
 
-bool pv_relay_interrupted(struct pv_vcpu *v, long result, bool cancelled)
+static bool pv_relay_interrupted(struct pv_vcpu *v, long result, bool cancelled)
 {
 	switch (v->pending) {
 	case PV_PENDING_CLOSE_ABOVE:
@@ -395,7 +373,7 @@ bool pv_relay_interrupted(struct pv_vcpu *v, long result, bool cancelled)
 	return false;
 }
 
-bool pv_relay_end(struct pv_vcpu *v, long result, struct pv_call *call)
+static bool pv_relay_end(struct pv_vcpu *v, long result, struct pv_call *call)
 {
 	/* An interrupted call keeps its mask until the handler has been set up. */
 	if (v->sig.mask_saved && result != -EINTR)
@@ -422,4 +400,38 @@ bool pv_relay_end(struct pv_vcpu *v, long result, struct pv_call *call)
 	default:
 		return pv_relay_done(v, result);
 	}
+}
+
+/* Nothing is left to do for the call: whatever it was, our turn is over. */
+static bool pv_relay_finished(struct pv_vcpu *v, bool more)
+{
+	if (!more && v->map_ticket) {
+		pv_map_unlock(v->vm, v->map_ticket);
+		v->map_ticket = 0;
+	}
+	return more;
+}
+
+bool pv_relay_begin(struct pv_vcpu *v, struct pv_call *call)
+{
+	return pv_relay_finished(v, pv_relay_start(v, call));
+}
+
+bool pv_relay_result(struct pv_vcpu *v, long result, bool cancelled, struct pv_call *call)
+{
+	bool more;
+
+	if (v->pending == PV_PENDING_NONE)
+		return false;
+	/* EINTR only if a handler is going to run, else once more. */
+	if (result == -EINTR && pv_relay_repeatable(v))
+		result = -ERESTARTNOHAND;
+	if (cancelled || (result <= -ERESTARTSYS && result >= -ERESTART_RESTARTBLOCK)) {
+		more = pv_relay_interrupted(v, result, cancelled);
+		if (more)
+			*call = v->call;
+	} else {
+		more = pv_relay_end(v, result, call);
+	}
+	return pv_relay_finished(v, more);
 }

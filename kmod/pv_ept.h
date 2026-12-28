@@ -36,8 +36,6 @@ u64 *pv_ept_prepare(struct pv_ept *ept, u64 gpa);
 bool pv_ept_install(struct pv_ept *ept, u64 *slot, u64 entry);
 /* Under the owner's lock: clear leaves in [start, end); returns how many. */
 unsigned long pv_ept_zap(struct pv_ept *ept, u64 start, u64 end);
-/* Leaf value for @gpa, 0 if none. Under the owner's lock. */
-u64 pv_ept_lookup(struct pv_ept *ept, u64 gpa);
 void pv_ept_destroy(struct pv_ept *ept);
 
 #endif /* PV_EPT_H */
